@@ -761,7 +761,14 @@ describe('sveltekit/expected-errors-and-dedupe', () => {
         sequenced.setStatus({ code: SpanStatusCode.ERROR, message: failure.message });
         sequenced.end();
       });
-      root.recordException(failure);
+      // Native spans may carry a built-file stack while
+      // captureException sees the source-mapped one: dedupe is
+      // by trace + name + message, not stack frame.
+      root.recordException({
+        name: 'Error',
+        message: failure.message,
+        stack: 'Error: sequenced boom\n    at load (file:///build/boom.js:3:8)',
+      });
       root.setStatus({ code: SpanStatusCode.ERROR, message: failure.message });
       root.end();
     });

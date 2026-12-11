@@ -27,7 +27,7 @@ test('relayAuth: unauthenticated rejected, session accepted and stamped', async 
     expect(eventsNamed(example.upstream.captured(), 'spectro.browser.navigation')).toEqual([]);
 
     await context.addCookies([
-      { name: 'example-session', value: 'example-session-value', url: example.origin },
+      { name: 'example-session', value: 'demo-only-not-a-real-session-token', url: example.origin },
     ]);
     await page.reload();
     await expect(page.getByRole('heading', { name: 'Example service' })).toBeVisible();

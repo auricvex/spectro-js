@@ -16,8 +16,8 @@ test('consent off: zero relay network', async ({ page, context, example }) => {
   await page.getByRole('button', { name: /Increment/ }).click();
   await expect(page.getByTestId('count')).toHaveText('1');
 
-  // Longer than the 5s browser flush interval: nothing may be sent.
-  await page.waitForTimeout(6_500);
+  // Two full 5s browser flush intervals: nothing may be sent.
+  await page.waitForTimeout(11_000);
   expect(relayRequests).toEqual([]);
   const captured = example.upstream.captured();
   expect(captured.events).toEqual([]);

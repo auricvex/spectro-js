@@ -2,10 +2,18 @@ import { expect, test } from './fixtures.js';
 import { eventsNamed, waitForTelemetry } from './harness.js';
 
 // Spec 12.2 case 12 (e2e layer): pagehide flush, real tab-close
-// flush, and bfcache back-forward navigation, per browser. These
-// are reported per browser honestly; weakening any of them needs a
-// decision record (spec 12.2), so failures here are evidence, not
-// something to retry or skip away.
+// flush, and back-forward navigation, per browser. These are
+// reported per browser honestly; weakening any of them needs a
+// decision record (spec 12.2), so failures here are evidence,
+// not something to retry or skip away.
+//
+// Honesty notes: the pagehide test dispatches a synthetic
+// event (the real tab-close test covers genuine teardown).
+// The back-forward test records pageshow.persisted but does
+// not claim bfcache proof: headless browsers may not restore
+// from bfcache, so the assertion is the back-forward
+// navigation event itself. Claiming bfcache coverage needs a
+// decision record with persisted=true evidence.
 
 test('pagehide flush delivers queued events', async ({ page, example }) => {
   await page.goto(`${example.baseURL}/`);
@@ -53,7 +61,17 @@ test('real tab close flush delivers queued events', async ({ browser, example })
   );
 });
 
-test('bfcache back-forward navigation emits back-forward event', async ({ page, example }) => {
+test('back-forward navigation emits back-forward event (bfcache not claimed)', async ({
+  page,
+  example,
+}) => {
+  await page.addInitScript(() => {
+    const w = window as unknown as { __spectroPageshowPersisted?: boolean[] };
+    w.__spectroPageshowPersisted = [];
+    window.addEventListener('pageshow', (event) => {
+      w.__spectroPageshowPersisted?.push((event as PageTransitionEvent).persisted);
+    });
+  });
   await page.goto(`${example.baseURL}/`);
   await expect(page.getByRole('heading', { name: 'Example service' })).toBeVisible();
   await page.goto(`${example.baseURL}/form`);
@@ -69,7 +87,7 @@ test('bfcache back-forward navigation emits back-forward event', async ({ page, 
       eventsNamed(c, 'spectro.browser.navigation').some(
         (e) => e.attributes['spectro.navigation.type'] === 'back-forward',
       ),
-    'back-forward navigation event after bfcache restore',
+    'back-forward navigation event after back/forward',
     20_000,
   );
 });

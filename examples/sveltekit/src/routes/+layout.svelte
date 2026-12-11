@@ -17,6 +17,7 @@
   <a href="./form">Form</a>
   <a href="./universal">Universal</a>
   <a href="./secret">Secret</a>
+  <a href="./client-boom">Client boom</a>
 </nav>
 <main>
   {@render children()}

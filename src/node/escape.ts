@@ -13,7 +13,12 @@ import {
 import type { ReadableSpan } from '@opentelemetry/sdk-trace';
 import type { DiagnosticsStore } from '../core/diagnostics.js';
 import { claimErrorLog } from '../core/error-dedupe.js';
-import { errorFingerprint, extractErrorInfo, normalizeErrorType } from '../core/fingerprint.js';
+import {
+  errorFingerprint,
+  errorLogDedupeKey,
+  extractErrorInfo,
+  normalizeErrorType,
+} from '../core/fingerprint.js';
 import type { RedactionOptions } from '../core/redaction.js';
 import { redactText } from '../core/redaction.js';
 import type { Attributes, OtelEscapeHatch, TracedOptions } from '../types.js';
@@ -113,7 +118,14 @@ export function emitSpanErrorLog(
     redaction,
   );
   attributes['spectro.error.fingerprint'] = fingerprint;
-  if (claimErrorLog(span.spanContext().traceId, fingerprint)) {
+  const dedupeKey = errorLogDedupeKey(
+    typeof attributes['exception.type'] === 'string' ? attributes['exception.type'] : 'Error',
+    typeof attributes['exception.message'] === 'string'
+      ? attributes['exception.message']
+      : (span.status.message ?? `Span ${span.name} ended with error status`),
+    redaction,
+  );
+  if (claimErrorLog(span.spanContext().traceId, dedupeKey)) {
     return;
   }
   const route = (span.attributes as Record<string, unknown>)['http.route'];

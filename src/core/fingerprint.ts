@@ -185,3 +185,20 @@ export function normalizeErrorType(errorType: unknown): string {
   }
   return ERROR_TYPE_NAME.test(value) ? value : 'error';
 }
+
+/**
+ * Dedupe key for one-error-log-per-trace: name + normalized
+ * message only, no stack frame. The same failure reaches the
+ * log pipeline through paths whose stacks legitimately differ
+ * (a native load span's built-file stack vs captureException's
+ * source-mapped stack), so including the frame would defeat
+ * the dedupe; within one trace, same name+message is the same
+ * failure for log purposes.
+ */
+export function errorLogDedupeKey(
+  name: string,
+  message: string,
+  options: RedactionOptions = {},
+): string {
+  return errorFingerprint({ name, message }, options);
+}

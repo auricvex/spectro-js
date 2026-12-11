@@ -16,6 +16,8 @@
       "!examples/*/.svelte-kit",
       "!examples/*/build",
       "!examples/*/build-base",
+      "!examples/*/build-notracing",
+      "!examples/*/build-relaypath",
       "!e2e/test-results",
       "!e2e/playwright-report"
     ]

@@ -1,3 +1,5 @@
 .svelte-kit/
 build/
 build-base/
+build-notracing
+build-relaypath

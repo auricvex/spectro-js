@@ -26,13 +26,26 @@ import {
 
 export const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 
-export type ExampleVariant = 'kit3' | 'kit3-base' | 'kit2';
+export type ExampleVariant = 'kit3' | 'kit3-base' | 'kit3-notracing' | 'kit3-relaypath' | 'kit2';
 
 const BUILD_DIRS: Record<ExampleVariant, string> = {
   kit3: join(repoRoot, 'examples/sveltekit/build'),
   'kit3-base': join(repoRoot, 'examples/sveltekit/build-base'),
+  'kit3-notracing': join(repoRoot, 'examples/sveltekit/build-notracing'),
+  'kit3-relaypath': join(repoRoot, 'examples/sveltekit/build-relaypath'),
   kit2: join(repoRoot, 'examples/sveltekit-kit2/build'),
 };
+
+/** Inherited OTEL_* / EXAMPLE_* must never leak into a test app. */
+function scrubbedEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined && !key.startsWith('OTEL_') && !key.startsWith('EXAMPLE_')) {
+      env[key] = value;
+    }
+  }
+  return env;
+}
 
 export interface ExampleApp {
   variant: ExampleVariant;
@@ -109,7 +122,7 @@ export async function startExample(options: StartExampleOptions = {}): Promise<E
   const child = spawn(process.execPath, [BUILD_DIRS[variant]], {
     cwd: repoRoot,
     env: {
-      ...process.env,
+      ...scrubbedEnv(),
       NODE_ENV: 'production',
       HOST: '127.0.0.1',
       PORT: String(port),
@@ -119,6 +132,8 @@ export async function startExample(options: StartExampleOptions = {}): Promise<E
       OTEL_EXPORTER_OTLP_ENDPOINT: upstream.url,
       EXAMPLE_ALLOW_ANONYMOUS_RELAY: allowAnonymousRelay ? '1' : '0',
       EXAMPLE_BASE_PATH: basePath,
+      ...(variant === 'kit3-notracing' ? { EXAMPLE_NATIVE_TRACING: '0' } : {}),
+      ...(variant === 'kit3-relaypath' ? { EXAMPLE_RELAY_PATH: '/telemetry' } : {}),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });

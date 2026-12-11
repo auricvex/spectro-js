@@ -12,7 +12,8 @@ export default defineConfig({
   plugins: [
     sveltekit({
       adapter: adapter({ out: process.env.EXAMPLE_BUILD_DIR ?? 'build' }),
-      tracing: { server: true },
+      // EXAMPLE_NATIVE_TRACING=0 builds the fallback-span variant.
+      tracing: { server: process.env.EXAMPLE_NATIVE_TRACING !== '0' },
       paths: { base: base as '' | '/base' },
     }),
   ],

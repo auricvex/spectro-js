@@ -3,6 +3,7 @@ import { trace } from '@opentelemetry/api';
 import { createWarnOnce, resetUnknownKeyWarnings, type WarnFn } from '../core/config.js';
 import { DiagnosticsStore } from '../core/diagnostics.js';
 import { claimErrorLog } from '../core/error-dedupe.js';
+import { errorLogDedupeKey } from '../core/fingerprint.js';
 import {
   buildConfigIdentity,
   clearInstanceRecord,
@@ -241,13 +242,15 @@ export class NodeInstance implements SpectroGuard {
       );
       // One error log per trace + fingerprint across
       // captureException and error-status span completion.
-      const fingerprint = errorAttributes['spectro.error.fingerprint'];
       const traceId = trace.getActiveSpan()?.spanContext().traceId;
-      if (
-        typeof fingerprint === 'string' &&
-        traceId !== undefined &&
-        claimErrorLog(traceId, fingerprint)
-      ) {
+      const dedupeKey = errorLogDedupeKey(
+        typeof errorAttributes['exception.type'] === 'string'
+          ? errorAttributes['exception.type']
+          : 'Error',
+        message,
+        this.#redaction,
+      );
+      if (traceId !== undefined && claimErrorLog(traceId, dedupeKey)) {
         this.#diagnostics.increment('errorsDeduped');
         return;
       }
