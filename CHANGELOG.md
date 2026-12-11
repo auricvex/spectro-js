@@ -53,6 +53,16 @@ a released version. Phase 4 (docs and release) is not done.
   3.5.2 and 2.70.4 (optional peer `^2.70.0 || ^3.0.0`), with example
   apps for both majors and a three-browser (Chromium, Firefox,
   WebKit) Playwright e2e suite in CI.
+- Documentation (Phase 4): guides for Node.js, the browser, and
+  SvelteKit (the three-file wiring), a configuration reference
+  covering every option of every entry, a privacy/defaults page, a
+  relay security page (threat model, staged limits, canonicalization,
+  anonymous-mode warning), and migration/upgrade notes including the
+  0.x semver policy, under `docs/`. A CI docs gate
+  (`pnpm check:docs`, part of `pnpm check`) extracts option names
+  from the `src/` types and fails if the configuration reference
+  drifts from the code, typechecks every TypeScript example in the
+  documentation, and resolves documentation links.
 - Release tooling: changelog-and-tag releases (this file plus a
   `vX.Y.Z` tag; the release workflow publishes via npm Trusted
   Publishing with provenance and creates the GitHub Release from the
