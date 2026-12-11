@@ -64,7 +64,6 @@ export class BrowserInstrumentations {
   #wrappedReplaceState: History['replaceState'] | undefined;
   #historyActive = false;
   #lastPath: string;
-  #lastNavigationAt = 0;
   #vitalsRegistered = false;
   #vitals = new Map<string, VitalState>();
   #vitalInstallPerf = 0;
@@ -309,7 +308,6 @@ export class BrowserInstrumentations {
             : 'initial';
       const duration =
         entry !== undefined && entry.domInteractive > 0 ? entry.domInteractive : undefined;
-      this.#lastNavigationAt = Date.now();
       this.#host.onNavigation(type, this.#lastPath, duration);
     }
   }
@@ -329,7 +327,6 @@ export class BrowserInstrumentations {
       return;
     }
     this.#lastPath = path;
-    this.#lastNavigationAt = Date.now();
     // Pending vitals belong to the page being left.
     this.#emitPendingVitals();
     this.#host.onNavigation(type, path, Math.max(0, performance.now() - startedPerf));

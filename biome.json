@@ -94,7 +94,7 @@
       }
     },
     {
-      "includes": ["src/browser/instrument.ts"],
+      "includes": ["src/browser/instrument.ts", "test/browser/api.test.ts"],
       "linter": {
         "rules": {
           "suspicious": {

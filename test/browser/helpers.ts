@@ -180,8 +180,8 @@ export function installFakeBrowser(
   Object.defineProperty(globalThis, 'navigator', { value: fakeNavigator, configurable: true });
 
   return {
-    window: fakeWindow as FakeBrowser['window'],
-    document: fakeDocument as FakeBrowser['document'],
+    window: fakeWindow as unknown as FakeBrowser['window'],
+    document: fakeDocument as unknown as FakeBrowser['document'],
     exports,
     beacons,
     appFetches,

@@ -78,8 +78,9 @@
     "attw": "attw --pack . --profile esm-only",
     "check:tarball": "node scripts/check-tarball.mjs",
     "check:licenses": "node scripts/check-licenses.mjs",
-    "package": "pnpm build && pnpm publint && pnpm attw && pnpm check:tarball",
-    "changeset": "changeset"
+    "package": "pnpm build && pnpm publint && pnpm attw && pnpm check:tarball && node scripts/check-browser-bundle.mjs",
+    "changeset": "changeset",
+    "check:bundle": "pnpm build && node scripts/check-browser-bundle.mjs"
   },
   "dependencies": {
     "@opentelemetry/context-async-hooks": "^3.1.2",
