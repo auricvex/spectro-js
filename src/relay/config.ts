@@ -83,6 +83,7 @@ function validateLimit(
   field: keyof RelayLimits,
   fallback: number,
   allowZero: boolean,
+  max: number,
 ): number {
   const value = limits[field];
   if (value === undefined) {
@@ -92,10 +93,11 @@ function validateLimit(
     typeof value !== 'number' ||
     !Number.isInteger(value) ||
     value < 0 ||
+    value > max ||
     (!allowZero && value === 0)
   ) {
     throw new SpectroConfigError(
-      `limits.${field} must be a ${allowZero ? 'non-negative' : 'positive'} integer`,
+      `limits.${field} must be a ${allowZero ? 'non-negative' : 'positive'} integer no greater than ${max}`,
     );
   }
   return value;
@@ -111,14 +113,22 @@ function resolveLimits(limits: RelayLimits | undefined, warn: WarnFn): ResolvedR
     warn,
   });
   return {
-    maxWireBytes: validateLimit(provided, 'maxWireBytes', 262_144, false),
-    maxDecompressedBytes: validateLimit(provided, 'maxDecompressedBytes', 1_048_576, false),
-    maxRecordsPerRequest: validateLimit(provided, 'maxRecordsPerRequest', 1000, false),
-    preAuthPerIpPerMinute: validateLimit(provided, 'preAuthPerIpPerMinute', 120, true),
-    perSubjectPerMinute: validateLimit(provided, 'perSubjectPerMinute', 60, true),
-    perIpPerMinute: validateLimit(provided, 'perIpPerMinute', 300, true),
-    authTimeoutMs: validateLimit(provided, 'authTimeoutMs', 2000, false),
-    upstreamTimeoutMs: validateLimit(provided, 'upstreamTimeoutMs', 10_000, false),
+    // Upper bounds keep a config typo from disabling a cap or
+    // overflowing setTimeout (which would fire immediately).
+    maxWireBytes: validateLimit(provided, 'maxWireBytes', 262_144, false, 16 * 1024 * 1024),
+    maxDecompressedBytes: validateLimit(
+      provided,
+      'maxDecompressedBytes',
+      1_048_576,
+      false,
+      16 * 1024 * 1024,
+    ),
+    maxRecordsPerRequest: validateLimit(provided, 'maxRecordsPerRequest', 1000, false, 100_000),
+    preAuthPerIpPerMinute: validateLimit(provided, 'preAuthPerIpPerMinute', 120, true, 1_000_000),
+    perSubjectPerMinute: validateLimit(provided, 'perSubjectPerMinute', 60, true, 1_000_000),
+    perIpPerMinute: validateLimit(provided, 'perIpPerMinute', 300, true, 1_000_000),
+    authTimeoutMs: validateLimit(provided, 'authTimeoutMs', 2000, false, 600_000),
+    upstreamTimeoutMs: validateLimit(provided, 'upstreamTimeoutMs', 10_000, false, 600_000),
   };
 }
 
@@ -171,7 +181,14 @@ function validateUpstreamHeaders(
   headers: Record<string, string>,
 ): Readonly<Record<string, string>> {
   const result: Record<string, string> = {};
+  const seenNames = new Set<string>();
   for (const [name, value] of Object.entries(headers)) {
+    if (seenNames.has(name.toLowerCase())) {
+      throw new SpectroConfigError(
+        'upstreamHeaders contains duplicate header names (case-insensitive)',
+      );
+    }
+    seenNames.add(name.toLowerCase());
     if (typeof value !== 'string' || /[\r\n\0]/.test(name) || /[\r\n\0]/.test(value)) {
       throw new SpectroConfigError('upstreamHeaders entries must be strings without CR or LF');
     }

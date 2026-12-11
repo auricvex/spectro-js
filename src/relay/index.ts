@@ -212,7 +212,13 @@ export function createRelayHandler(options: RelayOptions): RelayHandler {
     let clientAddress: string | null = null;
     try {
       const provided = resolved.getClientAddress(request);
-      if (typeof provided === 'string' && provided.trim().length > 0) {
+      if (
+        typeof provided === 'string' &&
+        provided.trim().length > 0 &&
+        provided.trim().length <= 256 &&
+        // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are the point
+        !/[\u0000-\u001f\u007f]/.test(provided)
+      ) {
         clientAddress = provided.trim();
       }
     } catch {
@@ -366,7 +372,10 @@ export function createRelayHandler(options: RelayOptions): RelayHandler {
       });
       if (upstream.status >= 200 && upstream.status < 300) {
         if (upstream.rejectedRecords > 0) {
-          diagnostics.increment('relayUpstreamRejectedRecords', upstream.rejectedRecords);
+          diagnostics.increment(
+            'relayUpstreamRejectedRecords',
+            Math.min(upstream.rejectedRecords, limits.maxRecordsPerRequest),
+          );
         }
         diagnostics.clearLastExportError();
         return new Response(null, {

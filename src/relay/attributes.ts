@@ -92,7 +92,29 @@ export function optionalArray(value: unknown): unknown[] {
  * level, and inside nested kvlist values.
  */
 export function isIdentityKey(key: string): boolean {
-  return key === 'user.id' || key === 'spectro.relay.subject_id' || key.startsWith('service.');
+  // Case and separator variants are the same identity claim to any
+  // downstream that normalizes keys, so they are stripped too:
+  // `User.Id`, `user_id`, and `Service.Name` never pass.
+  const normalized = key.toLowerCase().replace(/[_-]/g, '.');
+  return (
+    normalized === 'user.id' ||
+    normalized === 'spectro.relay.subject.id' ||
+    normalized.startsWith('service.')
+  );
+}
+
+/**
+ * True when an attribute key itself carries data the value rules
+ * would redact (email, `token=...`, card number, URL query) or
+ * control characters. Such attributes are dropped: forwarding the
+ * key while redacting the value would leak through the key.
+ */
+function isUnsafeKey(key: string): boolean {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are the point
+  if (/[\u0000-\u001f\u007f]/.test(key)) {
+    return true;
+  }
+  return redactString(key, {}) !== key;
 }
 
 const UUID_SHAPE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
@@ -216,8 +238,10 @@ export function canonicalizeAnyValue(
     case 'doubleValue':
       return { doubleValue: canonicalDoubleValue(inner) };
     case 'bytesValue': {
-      // Opaque bytes cannot be value-redacted; they are validated
-      // and size-capped (rejected, never truncated into corruption).
+      // Opaque bytes cannot be value-redacted, and the browser
+      // client never emits them. Forwarding them would be a
+      // base64 exfiltration channel straight through redaction, so
+      // a well-formed value is replaced, never forwarded.
       if (
         typeof inner !== 'string' ||
         inner.length > MAX_STRING_VALUE_LENGTH ||
@@ -226,7 +250,8 @@ export function canonicalizeAnyValue(
       ) {
         schemaViolation();
       }
-      return { bytesValue: inner };
+      ctx.diagnostics.increment('redactionsApplied');
+      return { stringValue: REDACTED };
     }
     case 'arrayValue': {
       const holder = requireRecord(inner);
@@ -256,7 +281,7 @@ export function canonicalizeAnyValue(
         ctx.diagnostics.increment('valuesTruncated');
         return { stringValue: TRUNCATED };
       }
-      const entries = canonicalizeAttributeList(values, ctx, { nested: true });
+      const entries = canonicalizeAttributeList(values, ctx, { nested: true, depth });
       if (entries.length > MAX_OBJECT_KEYS) {
         ctx.diagnostics.increment('valuesTruncated', entries.length - MAX_OBJECT_KEYS);
       }
@@ -272,6 +297,9 @@ export interface AttributeListOptions {
   stripKeys?: ReadonlySet<string>;
   /** Nested kvlist: the 128-per-list cap does not apply (64 kept). */
   nested?: boolean;
+  /** Nesting depth of the owning value; threaded so the depth cap
+   * cannot be reset by alternating kvlist and attribute lists. */
+  depth?: number;
 }
 
 export interface CanonicalAttribute {
@@ -315,17 +343,22 @@ export function canonicalizeAttributeList(
       ctx.diagnostics.increment('redactionsApplied');
       continue;
     }
-    if (key === 'session.id') {
+    if (isUnsafeKey(key)) {
+      ctx.diagnostics.increment('redactionsApplied');
+      continue;
+    }
+    const canonicalKey = key.toLowerCase() === 'session.id' ? 'session.id' : key;
+    if (canonicalKey === 'session.id') {
       const sessionValue = isRecord(rawValue) ? rawValue['stringValue'] : undefined;
       if (typeof sessionValue !== 'string' || !UUID_SHAPE.test(sessionValue)) {
         ctx.diagnostics.increment('redactionsApplied');
         continue;
       }
-      if (seen.has(key)) {
+      if (seen.has(canonicalKey)) {
         throw new RelaySchemaError('duplicate_attribute_keys');
       }
-      seen.add(key);
-      result.push({ key, value: { stringValue: sessionValue.toLowerCase() } });
+      seen.add(canonicalKey);
+      result.push({ key: canonicalKey, value: { stringValue: sessionValue.toLowerCase() } });
       continue;
     }
     if (options.allowlist !== undefined) {
@@ -337,11 +370,14 @@ export function canonicalizeAttributeList(
         continue;
       }
     }
-    if (seen.has(key)) {
+    if (seen.has(canonicalKey)) {
       throw new RelaySchemaError('duplicate_attribute_keys');
     }
-    seen.add(key);
-    result.push({ key, value: canonicalizeAnyValue(key, rawValue, ctx) });
+    seen.add(canonicalKey);
+    result.push({
+      key: canonicalKey,
+      value: canonicalizeAnyValue(canonicalKey, rawValue, ctx, (options.depth ?? 0) + 1),
+    });
   }
   return result;
 }

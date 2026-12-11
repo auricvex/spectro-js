@@ -12,8 +12,6 @@ import {
  * violations; free text is value-redacted and capped.
  */
 
-const MAX_TRACE_STATE_LENGTH = 512;
-
 const HEX_ID = /^[0-9a-fA-F]+$/;
 
 export function canonicalId(value: unknown, hexLength: number): string {
@@ -67,7 +65,7 @@ export function canonicalEnum(
   if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= max) {
     return value;
   }
-  if (typeof value === 'string' && names[value] !== undefined) {
+  if (typeof value === 'string' && Object.hasOwn(names, value)) {
     return names[value];
   }
   return schemaViolation();
@@ -106,20 +104,6 @@ export function canonicalFlags(value: unknown): number | undefined {
     return value;
   }
   return schemaViolation();
-}
-
-export function canonicalTraceState(value: unknown, ctx: CanonicalizeContext): string | undefined {
-  if (value === undefined || value === '') {
-    return undefined;
-  }
-  if (typeof value !== 'string' || value.length > MAX_TRACE_STATE_LENGTH) {
-    schemaViolation();
-  }
-  // Printable ASCII only, value-redacted like any other free text.
-  if (!/^[\x20-\x7e]+$/.test(value)) {
-    schemaViolation();
-  }
-  return redactFreeText(value, MAX_TRACE_STATE_LENGTH, ctx);
 }
 
 export function requiredName(value: unknown, ctx: CanonicalizeContext): string {

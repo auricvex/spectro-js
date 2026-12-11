@@ -117,7 +117,8 @@ describe('relay/canonicalization-adversarial', () => {
     const scopeAttrs = attrMap(scope['attributes']);
     expect(scopeAttrs.has('user.id')).toBe(false);
     expect(scopeAttrs.has('service.name')).toBe(false);
-    expect(scopeAttrs.get('scope.note')).toEqual({ stringValue: 'kept' });
+    // Scope attributes are dropped entirely, never forwarded.
+    expect(scopeAttrs.size).toBe(0);
 
     const span = firstSpan(forwarded);
     const spanAttrs = attrMap(span['attributes']);
@@ -406,7 +407,7 @@ describe('relay/canonicalization-adversarial', () => {
     expect(handler.diagnostics().valuesTruncated).toBeGreaterThan(0);
   });
 
-  it('preserves typed values: int, double, bool, bytes, arrays', async () => {
+  it('preserves typed values: int, double, bool, arrays; bytes are redacted', async () => {
     const handler = makeHandler();
     const payload = tracesPayload({
       attributes: [
@@ -423,7 +424,8 @@ describe('relay/canonicalization-adversarial', () => {
     expect(attrs.get('count')).toEqual({ intValue: '9007199254740993' });
     expect(attrs.get('ratio')).toEqual({ doubleValue: 0.5 });
     expect(attrs.get('ok')).toEqual({ boolValue: true });
-    expect(attrs.get('blob')).toEqual({ bytesValue: 'QUJD' });
+    // Opaque bytes are replaced, never forwarded (redaction bypass).
+    expect(attrs.get('blob')).toEqual({ stringValue: '[REDACTED]' });
     expect(attrs.get('empty')).toEqual({});
   });
 

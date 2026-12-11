@@ -17,7 +17,6 @@ import {
   canonicalFlags,
   canonicalId,
   canonicalTimestamp,
-  canonicalTraceState,
   optionalId,
   optionalTimestamp,
   requiredName,
@@ -56,6 +55,9 @@ const MAX_LINKS_PER_SPAN = 128;
 const RESOURCE_STAMPED_KEYS: ReadonlySet<string> = new Set([
   'deployment.environment.name',
   'spectro.release',
+  'telemetry.sdk.name',
+  'telemetry.sdk.version',
+  'telemetry.sdk.language',
 ]);
 
 const RESOURCE_ALLOWLIST: ReadonlySet<string> = new Set(BROWSER_RESOURCE_ATTRIBUTE_ALLOWLIST);
@@ -81,6 +83,9 @@ function canonicalResource(raw: unknown, ctx: PayloadContext): JsonRecord {
   });
   const stamped: { key: string; value: JsonRecord }[] = [
     { key: 'service.name', value: { stringValue: ctx.identity.serviceName } },
+    { key: 'telemetry.sdk.name', value: { stringValue: 'spectro' } },
+    { key: 'telemetry.sdk.version', value: { stringValue: RELAY_SCOPE_VERSION } },
+    { key: 'telemetry.sdk.language', value: { stringValue: 'webjs' } },
   ];
   if (ctx.identity.release !== undefined) {
     stamped.push(
@@ -108,12 +113,15 @@ function canonicalResource(raw: unknown, ctx: PayloadContext): JsonRecord {
 
 function canonicalScope(raw: unknown, ctx: PayloadContext): JsonRecord {
   const scope = raw === undefined ? {} : requireRecord(raw);
+  // Scope attributes are dropped, not forwarded: the browser client
+  // never sends any, and an arbitrary client-asserted attribute set
+  // on the scope is surface with no legitimate use. They are still
+  // validated and counted against the per-request budgets.
   const attributes = canonicalizeAttributeList(scope['attributes'], ctx);
-  const result: JsonRecord = { name: RELAY_SCOPE_NAME, version: RELAY_SCOPE_VERSION };
   if (attributes.length > 0) {
-    result['attributes'] = attributes;
+    ctx.diagnostics.increment('redactionsApplied', attributes.length);
   }
-  return result;
+  return { name: RELAY_SCOPE_NAME, version: RELAY_SCOPE_VERSION };
 }
 
 function canonicalSpanEvent(raw: unknown, ctx: PayloadContext): JsonRecord {
@@ -135,10 +143,8 @@ function canonicalSpanLink(raw: unknown, ctx: PayloadContext): JsonRecord {
     traceId: canonicalId(link['traceId'], 32),
     spanId: canonicalId(link['spanId'], 16),
   };
-  const traceState = canonicalTraceState(link['traceState'], ctx);
-  if (traceState !== undefined) {
-    result['traceState'] = traceState;
-  }
+  // traceState is not forwarded: vendor state is opaque client
+  // data the upstream does not need (trace joining uses IDs).
   const attributes = canonicalizeAttributeList(link['attributes'], ctx);
   if (attributes.length > 0) {
     result['attributes'] = attributes;
@@ -157,10 +163,7 @@ function canonicalSpan(raw: unknown, ctx: PayloadContext): JsonRecord {
     traceId: canonicalId(span['traceId'], 32),
     spanId: canonicalId(span['spanId'], 16),
   };
-  const traceState = canonicalTraceState(span['traceState'], ctx);
-  if (traceState !== undefined) {
-    result['traceState'] = traceState;
-  }
+  // traceState is not forwarded (see canonicalSpanLink).
   const parentSpanId = optionalId(span['parentSpanId'], 16);
   if (parentSpanId !== undefined) {
     result['parentSpanId'] = parentSpanId;
