@@ -29,9 +29,11 @@ consumer project is named in this repository.
 - Vitest + v8 coverage on `src/`; thresholds are the measured
   baseline in `vitest.config.ts` (below the 90% template standard —
   ratchet up, never down)
-- publint + attw (`--pack . --profile esm-only`) + tarball allowlist +
+- publint + attw (`--pack . --profile esm-only`) + tarball allowlist
+  (derived from the `files` field, exports targets required) +
   browser bundle budget + clean-room pack-and-install smoke test +
-  production licence allowlist
+  TypeScript consumer compile at the TS 5.0 floor and current TS +
+  package-metadata gate + production licence allowlist
 - Playwright e2e against the SvelteKit examples (separate workflow)
 
 Runtime floor is Node `>=22.15.0`; build floor is higher (tsdown:

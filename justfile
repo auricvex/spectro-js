@@ -29,6 +29,7 @@ build:
     pnpm build
 
 # Build + publint + attw + tarball + bundle budget + clean-room smoke
+# + TypeScript consumer (TS 5.0 floor and current TS)
 package:
     pnpm package
 
