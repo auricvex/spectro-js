@@ -3,6 +3,16 @@ name: Release
 # Tag push publishes. Manual dispatch is a dry-run rehearsal only and
 # never publishes; to release, push a vX.Y.Z tag (see
 # CONTRIBUTING.md "Releases", including the one-time npm bootstrap).
+#
+# Two jobs: `verify` runs the full gate with a read-only token and no
+# OIDC identity; `publish` runs only on a v* tag push, after verify,
+# and is the only job holding contents:write / id-token:write. A
+# dry-run dispatch therefore never mints an OIDC token.
+# Actions in this workflow are pinned to full commit SHAs (deviation
+# from the template's major-version tags): this workflow can publish,
+# so a moved tag must not change what runs with publishing rights.
+# Other workflows keep major tags for template parity; bump the SHAs
+# here deliberately when upgrading an action.
 on:
   push:
     tags: ["v*.*.*"]
@@ -13,23 +23,31 @@ on:
         type: boolean
         default: true
 
-# contents: write for the GitHub Release, id-token: write for npm
-# Trusted Publishing (OIDC). No NPM_TOKEN anywhere.
+# Least privilege by default; the publish job widens its own token.
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Verify, release, publish
+  verify:
+    name: Verify (full gate, read-only)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      name: ${{ steps.meta.outputs.name }}
+      version: ${{ steps.meta.outputs.version }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # Full history so the tag-ancestry guard below can compare
+          # against origin/main.
+          fetch-depth: 0
       - uses: ./.github/actions/setup
         with:
           # Trusted Publishing requires Node >= 22.14 and npm >= 11.5.1
@@ -78,6 +96,20 @@ jobs:
           echo "dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
           echo "Releasing $NAME@$VERSION (dry_run=$DRY_RUN)"
 
+      - name: Require tag commit on main
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          # Only reviewed, merged code may publish: the tagged commit
+          # must already be part of origin/main, not a side branch or
+          # a commit that exists only under the tag.
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Tag commit $GITHUB_SHA is not an ancestor of origin/main. Merge to main first, then tag."
+            exit 1
+          fi
+          echo "Tag commit is on origin/main."
+
       - name: Extract changelog section
         env:
           VERSION: ${{ steps.meta.outputs.version }}
@@ -97,6 +129,7 @@ jobs:
       - name: Full gate
         run: |
           pnpm check
+          pnpm check:licenses
           pnpm test:coverage
           pnpm package
 
@@ -115,29 +148,6 @@ jobs:
             echo "$NAME@$VERSION not on npm yet."
           fi
 
-      - name: Publish to npm via Trusted Publishing
-        if: steps.meta.outputs.dry_run != 'true' && steps.npm-state.outputs.published != 'true'
-        run: |
-          set -euo pipefail
-          # OIDC only: a stray NODE_AUTH_TOKEN (e.g. injected by
-          # setup-node registry-url, which this workflow deliberately
-          # does not set) would break Trusted Publishing.
-          unset NODE_AUTH_TOKEN
-          npm publish --provenance --access public
-
-      - name: Create GitHub Release if missing
-        if: steps.meta.outputs.dry_run != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.meta.outputs.version }}
-        run: |
-          set -euo pipefail
-          if gh release view "v$VERSION" > /dev/null 2>&1; then
-            echo "GitHub Release v$VERSION already exists; skipping."
-          else
-            gh release create "v$VERSION" --title "v$VERSION" --notes-file release-notes.md
-          fi
-
       - name: Dry-run summary
         if: steps.meta.outputs.dry_run == 'true'
         env:
@@ -149,3 +159,97 @@ jobs:
           echo "  - publish $NAME@$VERSION via npm Trusted Publishing (already on npm: $PUBLISHED)"
           echo "  - create GitHub Release v$VERSION from the changelog section"
           echo "Nothing was published."
+
+  publish:
+    name: Publish (tag push only)
+    needs: verify
+    # Dispatch can never reach this job, whatever its inputs say.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      # contents: write for the GitHub Release, id-token: write for
+      # npm Trusted Publishing (OIDC). No NPM_TOKEN anywhere.
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup
+        with:
+          node-version: "24.24.0"
+      - name: Pin npm for Trusted Publishing
+        run: |
+          npm install -g npm@12.2.3
+          node --version
+          npm --version
+
+      # Cheap re-verification on this runner: the full gate already
+      # ran in `verify` on this same commit, but the publish job does
+      # not trust job outputs for what it is about to publish.
+      - name: Re-verify version, repository, and changelog
+        id: meta
+        run: |
+          set -euo pipefail
+          NAME="$(node -p "require('./package.json').name")"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ "$VERSION" != "$PKG_VERSION" ]; then
+            echo "::error::Tag version $VERSION != package.json version $PKG_VERSION"
+            exit 1
+          fi
+          case "$GITHUB_REPOSITORY" in
+            *-template)
+              echo "::error::Refusing to publish from a *-template repository."
+              exit 1
+              ;;
+          esac
+          node scripts/extract-changelog.mjs "$VERSION" > release-notes.md
+          cat release-notes.md
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Publishing $NAME@$VERSION"
+
+      - name: Build
+        run: |
+          # Fresh runner: dist/ from the verify job is not carried
+          # over, and npm publish packs whatever is on disk. Build
+          # from the same commit verify gated; the package gate
+          # (publint/attw/tarball/bundle/smoke) already ran there.
+          pnpm build
+
+      - name: Check whether this version is already on npm
+        id: npm-state
+        env:
+          NAME: ${{ steps.meta.outputs.name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          if npm view "$NAME@$VERSION" version > /dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "$NAME@$VERSION already exists on npm; publish step will be skipped."
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            echo "$NAME@$VERSION not on npm yet."
+          fi
+
+      - name: Publish to npm via Trusted Publishing
+        if: steps.npm-state.outputs.published != 'true'
+        run: |
+          set -euo pipefail
+          # OIDC only: a stray NODE_AUTH_TOKEN (e.g. injected by
+          # setup-node registry-url, which this workflow deliberately
+          # does not set) would break Trusted Publishing.
+          unset NODE_AUTH_TOKEN
+          npm publish --provenance --access public
+
+      - name: Create GitHub Release if missing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "v$VERSION" > /dev/null 2>&1; then
+            echo "GitHub Release v$VERSION already exists; skipping."
+          else
+            gh release create "v$VERSION" --title "v$VERSION" --notes-file release-notes.md
+          fi

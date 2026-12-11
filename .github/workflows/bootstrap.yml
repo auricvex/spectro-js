@@ -13,6 +13,13 @@ name: Bootstrap npm package
 # CONTRIBUTING.md "Releases"). Every later release goes through
 # release.yml. The package bootstrapped here is @auricvex/spectro;
 # this is a maintainer-manual, one-time step.
+#
+# Actions in this workflow are pinned to full commit SHAs (deviation
+# from the template's major-version tags): this workflow publishes
+# with a token, so a moved tag must not change what runs with
+# publishing rights.
+# Other workflows keep major tags for template parity; bump the SHAs
+# here deliberately when upgrading an action.
 on:
   workflow_dispatch:
     inputs:
@@ -23,7 +30,9 @@ on:
       dry_run:
         description: "Dry run only (guards + full gate + npm publish --dry-run)"
         type: boolean
-        default: false
+        # Safe by default, matching release.yml: a real bootstrap
+        # publish requires explicitly unchecking this.
+        default: true
 
 # Read-only: bootstrap creates no tag and no GitHub Release.
 permissions:
@@ -39,7 +48,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - name: Require main branch
+        run: |
+          set -euo pipefail
+          # Both real and dry runs: bootstrap publishes (or rehearses
+          # publishing) the placeholder from reviewed, merged code
+          # only, never from a side branch.
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Bootstrap must be dispatched from main (got $GITHUB_REF). Merge first, then dispatch from main."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup
         with:
           node-version: "24.24.0"
@@ -127,6 +146,7 @@ jobs:
       - name: Full gate
         run: |
           pnpm check
+          pnpm check:licenses
           pnpm test:coverage
           pnpm package
 

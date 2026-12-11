@@ -5,6 +5,11 @@ description: >-
   Node, restore the pnpm store cache, and install with a frozen
   lockfile. The cache is saved only from main, so pull requests can
   read it but never poison or bloat it.
+# Actions here are pinned to full commit SHAs (deviation from the
+# template's major-version tags): the release and bootstrap workflows
+# consume this action while holding publishing rights, so a moved tag
+# must not change what runs there. Other workflows' direct actions
+# keep major tags for template parity; bump these SHAs deliberately.
 inputs:
   node-version:
     description: Node.js version to set up
@@ -12,15 +17,15 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: pnpm/action-setup@v6
-    - uses: actions/setup-node@v7
+    - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
       with:
         node-version: ${{ inputs.node-version }}
     - name: Get pnpm store path
       id: store
       shell: bash
       run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
-    - uses: actions/cache/restore@v6
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       id: cache
       with:
         path: ${{ steps.store.outputs.path }}
@@ -29,7 +34,7 @@ runs:
     - name: Install dependencies
       shell: bash
       run: pnpm install --frozen-lockfile
-    - uses: actions/cache/save@v6
+    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
       with:
         path: ${{ steps.store.outputs.path }}
