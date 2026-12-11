@@ -1,6 +1,6 @@
 import type { Attributes, Diagnostics, Logger, LogLevel, TracedOptions } from '../types.js';
 import { emptyDiagnostics } from './diagnostics.js';
-import { getActiveInstance } from './lifecycle.js';
+import { getActiveInstance, getInstanceRecord } from './lifecycle.js';
 
 /**
  * Universal helpers: dispatch to whichever instance is active in the
@@ -55,7 +55,12 @@ class DispatchLogger implements Logger {
   }
 
   child(attributes: Attributes): Logger {
-    return new DispatchLogger({ ...this.#attributes, ...attributes });
+    try {
+      return new DispatchLogger({ ...this.#attributes, ...attributes });
+    } catch {
+      // A throwing attribute getter must not crash the caller.
+      return new DispatchLogger({ ...this.#attributes });
+    }
   }
 }
 
@@ -92,15 +97,27 @@ export function captureException(error: unknown, attributes?: Attributes): void 
 }
 
 /**
- * Dispatching `diagnostics()`. Before `init()` every counter is 0:
- * nothing was started, sampled, dropped, or exported.
+ * Dispatching `diagnostics()`. Before `init()` every counter is 0.
+ * After init the record is read regardless of lifecycle state, so
+ * counters stay readable (and monotonic) during and after shutdown:
+ * "what did spectro drop?" must remain answerable after teardown.
  */
 export function diagnostics(): Diagnostics {
-  try {
-    const snapshot = getActiveInstance()?.diagnostics();
-    return snapshot === undefined ? emptyDiagnostics() : { ...snapshot };
-  } catch {
+  const record = getInstanceRecord();
+  if (record === undefined) {
     return emptyDiagnostics();
+  }
+  try {
+    if (record.diagnostics !== undefined) {
+      return record.diagnostics.snapshot();
+    }
+    return { ...record.guard.diagnostics() };
+  } catch {
+    try {
+      return record.diagnostics?.snapshot() ?? emptyDiagnostics();
+    } catch {
+      return emptyDiagnostics();
+    }
   }
 }
 

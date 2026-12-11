@@ -55,30 +55,36 @@ function matchesPattern(pattern: string, value: string): boolean {
  * attribute for manual spans. A rule with no criteria never matches.
  */
 export function matchesSamplingRule(rule: SamplingRule, context: SamplingContext): boolean {
-  const attributes = context.attributes ?? {};
-  let criteria = 0;
-  if (rule.spanName !== undefined) {
-    criteria += 1;
-    if (!matchesPattern(rule.spanName, context.spanName)) {
-      return false;
-    }
-  }
-  if (rule.route !== undefined) {
-    criteria += 1;
-    const route = attributes['http.route'] ?? attributes['route'];
-    if (typeof route !== 'string' || !matchesPattern(rule.route, route)) {
-      return false;
-    }
-  }
-  if (rule.attributes !== undefined) {
-    for (const [key, expected] of Object.entries(rule.attributes)) {
+  try {
+    const attributes = context.attributes ?? {};
+    let criteria = 0;
+    if (rule.spanName !== undefined) {
       criteria += 1;
-      if (!(key in attributes) || attributes[key] !== expected) {
+      if (!matchesPattern(rule.spanName, context.spanName)) {
         return false;
       }
     }
+    if (rule.route !== undefined) {
+      criteria += 1;
+      const route = attributes['http.route'] ?? attributes['route'];
+      if (typeof route !== 'string' || !matchesPattern(rule.route, route)) {
+        return false;
+      }
+    }
+    if (rule.attributes !== undefined) {
+      for (const [key, expected] of Object.entries(rule.attributes)) {
+        criteria += 1;
+        if (!(key in attributes) || attributes[key] !== expected) {
+          return false;
+        }
+      }
+    }
+    return criteria > 0;
+  } catch {
+    // A sampler must never throw into application code; an unreadable
+    // rule or attribute set simply does not match.
+    return false;
   }
-  return criteria > 0;
 }
 
 /** True when any force-keep rule matches. */
@@ -162,53 +168,71 @@ export type SamplingReason =
 
 export interface SamplingDecision {
   sampled: boolean;
-  /** A force-keep rule matched and decided (or confirmed) the keep. */
+  /**
+   * True only when a force-keep rule was the deciding factor: the
+   * span would otherwise have been sampled out. A rule that merely
+   * agrees with always-on, a sampled parent, or a ratio keep does
+   * not count, so `spansForceKept` measures what the rules rescued.
+   */
   forceKept: boolean;
   reason: SamplingReason;
 }
 
 /**
- * Decide one span. Force-keep never overrides a sampled-out parent in
- * parent-based modes (that would export an orphan) and never
- * overrides `always_off`. Non-parent-based modes ignore the parent,
- * matching OpenTelemetry sampler semantics.
+ * Decide one span.
+ *
+ * - `always_off` drops everything; `parentbased_always_off` follows a
+ *   sampled parent (OpenTelemetry semantics) and drops roots and
+ *   children of unsampled parents. Force-keep overrides neither.
+ * - An unsampled **remote** parent vetoes every keep, in every mode
+ *   including `always_on` and `traceidratio`: force-keep never
+ *   overrides the upstream decision, which would export an orphan.
+ *   Non-parent-based modes ignore a *local* parent, matching
+ *   OpenTelemetry sampler semantics.
+ * - In parent-based modes a sampled parent keeps the child; the rule
+ *   is not the deciding factor and `forceKept` stays false.
+ * - Otherwise the ratio decides, and a matching rule rescues a
+ *   ratio-out span (`forceKept: true`). A missing or invalid trace ID
+ *   fails closed: ratio sampling without a trace ID samples out
+ *   unless a rule rescues the span.
  */
 export function evaluateSampling(input: SamplingInput): SamplingDecision {
   const ratio = input.ratio ?? 1;
   const mode: SamplerMode =
     input.mode ?? (ratio >= 1 ? 'parentbased-always-on' : 'parentbased-traceidratio');
   const ruleMatches = matchesForceKeep(input.forceKeep, input);
+  const parent = input.parent ?? undefined;
 
   if (mode === 'always-off' || mode === 'parentbased-always-off') {
-    // Parent-based always-off still follows a sampled parent, per
-    // OpenTelemetry semantics; plain always-off drops everything.
-    if (mode === 'parentbased-always-off' && input.parent?.sampled === true) {
+    if (mode === 'parentbased-always-off' && parent?.sampled === true) {
       return { sampled: true, forceKept: false, reason: 'parent-sampled' };
     }
     return { sampled: false, forceKept: false, reason: 'always-off' };
   }
+  if (parent !== undefined && !parent.sampled && parent.isRemote === true) {
+    return { sampled: false, forceKept: false, reason: 'parent-unsampled' };
+  }
   if (mode === 'always-on') {
-    return { sampled: true, forceKept: ruleMatches, reason: 'always-on' };
+    return { sampled: true, forceKept: false, reason: 'always-on' };
   }
 
   const parentBased = mode.startsWith('parentbased');
-  if (parentBased && input.parent !== null && input.parent !== undefined) {
-    if (!input.parent.sampled) {
+  if (parentBased && parent !== undefined) {
+    if (!parent.sampled) {
       return { sampled: false, forceKept: false, reason: 'parent-unsampled' };
     }
-    return {
-      sampled: true,
-      forceKept: ruleMatches,
-      reason: ruleMatches ? 'force-keep' : 'parent-sampled',
-    };
+    return { sampled: true, forceKept: false, reason: 'parent-sampled' };
   }
 
-  if (ruleMatches) {
-    return { sampled: true, forceKept: true, reason: 'force-keep' };
-  }
   if (mode === 'parentbased-always-on' || ratio >= 1) {
     return { sampled: true, forceKept: false, reason: 'always-on' };
   }
-  const sampled = input.traceId !== undefined ? isTraceIdSampled(input.traceId, ratio) : ratio > 0;
-  return { sampled, forceKept: false, reason: sampled ? 'ratio-in' : 'ratio-out' };
+  const ratioSampled = input.traceId !== undefined ? isTraceIdSampled(input.traceId, ratio) : false;
+  if (ratioSampled) {
+    return { sampled: true, forceKept: false, reason: 'ratio-in' };
+  }
+  if (ruleMatches) {
+    return { sampled: true, forceKept: true, reason: 'force-keep' };
+  }
+  return { sampled: false, forceKept: false, reason: 'ratio-out' };
 }

@@ -79,8 +79,9 @@ describe('core/sampling-rules', () => {
       forceKeep: rules,
       parent: { sampled: true },
     });
-    expect(child.sampled).toBe(true);
-    expect(child.forceKept).toBe(true);
+    // The sampled parent already kept the child; the rule was not
+    // the deciding factor, so it does not count as force-kept.
+    expect(child).toEqual({ sampled: true, forceKept: false, reason: 'parent-sampled' });
   });
 
   it('parent decision and always-off take precedence', () => {
@@ -110,5 +111,115 @@ describe('core/sampling-rules', () => {
     expect(isSessionSampled('session-example', 1)).toBe(true);
     expect(isSessionSampled('session-example', 0)).toBe(false);
     expect(isSessionSampled('session-example', 0.5)).toBe(isSessionSampled('session-example', 0.5));
+  });
+});
+
+describe('core/sampling-review-fixes', () => {
+  const rules = [{ route: '/health' }];
+  const health = { spanName: 'GET /health', attributes: { 'http.route': '/health' } };
+
+  it('missing trace ID fails closed under ratio sampling', () => {
+    expect(evaluateSampling({ spanName: 'root', ratio: 0.5 })).toEqual({
+      sampled: false,
+      forceKept: false,
+      reason: 'ratio-out',
+    });
+    // A matching rule still rescues it, as the deciding factor.
+    expect(evaluateSampling({ ...health, ratio: 0.5, forceKeep: rules })).toEqual({
+      sampled: true,
+      forceKept: true,
+      reason: 'force-keep',
+    });
+    // Ratio 1 keeps everything regardless of trace ID.
+    expect(evaluateSampling({ spanName: 'root', ratio: 1 }).sampled).toBe(true);
+  });
+
+  it('forceKept counts only when the rule was the deciding factor', () => {
+    // Always-on would have kept it anyway.
+    expect(evaluateSampling({ ...health, ratio: 1, forceKeep: rules })).toEqual({
+      sampled: true,
+      forceKept: false,
+      reason: 'always-on',
+    });
+    expect(evaluateSampling({ ...health, ratio: 0, forceKeep: rules, mode: 'always-on' })).toEqual({
+      sampled: true,
+      forceKept: false,
+      reason: 'always-on',
+    });
+    // Ratio-in would have kept it anyway. This trace ID's ratio value
+    // is below 0.99, so the ratio alone keeps the span.
+    expect(
+      evaluateSampling({
+        ...health,
+        ratio: 0.99,
+        forceKeep: rules,
+        traceId: '00000000000000000000000000000001',
+      }),
+    ).toEqual({ sampled: true, forceKept: false, reason: 'ratio-in' });
+    // Ratio-out rescued by the rule counts.
+    expect(
+      evaluateSampling({
+        ...health,
+        ratio: 0,
+        forceKeep: rules,
+        traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      }),
+    ).toEqual({ sampled: true, forceKept: true, reason: 'force-keep' });
+  });
+
+  it('parentbased-always-off follows a sampled parent, drops the rest', () => {
+    expect(
+      evaluateSampling({
+        ...health,
+        forceKeep: rules,
+        mode: 'parentbased-always-off',
+        parent: { sampled: true },
+      }),
+    ).toEqual({ sampled: true, forceKept: false, reason: 'parent-sampled' });
+    expect(
+      evaluateSampling({ ...health, forceKeep: rules, mode: 'parentbased-always-off' }),
+    ).toEqual({ sampled: false, forceKept: false, reason: 'always-off' });
+    expect(
+      evaluateSampling({
+        ...health,
+        forceKeep: rules,
+        mode: 'parentbased-always-off',
+        parent: { sampled: false },
+      }),
+    ).toEqual({ sampled: false, forceKept: false, reason: 'always-off' });
+  });
+
+  it('non-parent modes never force-keep over an unsampled remote parent', () => {
+    const remoteUnsampled = { sampled: false, isRemote: true };
+    expect(
+      evaluateSampling({
+        ...health,
+        ratio: 0,
+        forceKeep: rules,
+        mode: 'traceidratio',
+        parent: remoteUnsampled,
+        traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      }),
+    ).toEqual({ sampled: false, forceKept: false, reason: 'parent-unsampled' });
+    expect(
+      evaluateSampling({
+        ...health,
+        forceKeep: rules,
+        mode: 'always-on',
+        parent: remoteUnsampled,
+      }),
+    ).toEqual({ sampled: false, forceKept: false, reason: 'parent-unsampled' });
+    // A local unsampled parent is ignored by non-parent modes; the
+    // ratio (here rescued by the rule) decides.
+    expect(
+      evaluateSampling({
+        ...health,
+        ratio: 0,
+        forceKeep: rules,
+        mode: 'traceidratio',
+        parent: { sampled: false, isRemote: false },
+        traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      }),
+    ).toEqual({ sampled: true, forceKept: true, reason: 'force-keep' });
   });
 });

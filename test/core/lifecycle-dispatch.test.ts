@@ -9,9 +9,11 @@ import {
   decideInit,
   getActiveInstance,
   getInstanceState,
+  REGISTRY_KEY,
   setActiveInstance,
   transitionInstanceState,
 } from '../../src/core/lifecycle.js';
+import { DiagnosticsStore } from '../../src/core/diagnostics.js';
 import type { Attributes, Logger, SpectroGuard } from '../../src/types.js';
 import { SpectroConfigError } from '../../src/types.js';
 
@@ -144,7 +146,7 @@ describe('core/lifecycle-registry', () => {
     );
     expect(otherDifference.action).toBe('return-existing');
     if (otherDifference.action === 'return-existing') {
-      expect(otherDifference.differingOther).toContain('sampling');
+      expect(otherDifference.differingOther).toContain('sampling.ratio');
     }
   });
 
@@ -161,5 +163,105 @@ describe('core/lifecycle-registry', () => {
     expect(comparison.identical).toBe(false);
     expect(comparison.differingOther).toContain('sveltekit.relayAuth');
     expect(comparison.differingCritical).toEqual([]);
+  });
+});
+
+describe('core/lifecycle-review-fixes', () => {
+  it('nested sveltekit.relayPath is critical: differing value throws', () => {
+    setActiveInstance(
+      fakeGuard([]),
+      buildConfigIdentity({
+        serviceName: 'example-service',
+        sveltekit: { relayPath: '/__spectro' },
+      }),
+    );
+    expect(() =>
+      decideInit(
+        buildConfigIdentity({
+          serviceName: 'example-service',
+          sveltekit: { relayPath: '/other-relay' },
+        }),
+      ),
+    ).toThrow(/sveltekit\.relayPath/);
+    const same = decideInit(
+      buildConfigIdentity({
+        serviceName: 'example-service',
+        sveltekit: { relayPath: '/__spectro' },
+      }),
+    );
+    expect(same.action).toBe('return-existing');
+  });
+
+  it('array items compare properly: RegExp by form, functions by presence', () => {
+    const first = buildConfigIdentity({
+      serviceName: 'example-service',
+      propagateTraceHeaderCorsUrls: [/example\.com$/, 'https://example.com', () => true],
+    });
+    const same = buildConfigIdentity({
+      serviceName: 'example-service',
+      propagateTraceHeaderCorsUrls: [/example\.com$/, 'https://example.com', () => false],
+    });
+    expect(compareConfigIdentity(first, same).identical).toBe(true);
+
+    const differentPattern = buildConfigIdentity({
+      serviceName: 'example-service',
+      propagateTraceHeaderCorsUrls: [/other\.example\.com$/, 'https://example.com', () => true],
+    });
+    const patternComparison = compareConfigIdentity(first, differentPattern);
+    expect(patternComparison.identical).toBe(false);
+    expect(patternComparison.differingOther).toContain('propagateTraceHeaderCorsUrls.0');
+
+    const missingFunction = buildConfigIdentity({
+      serviceName: 'example-service',
+      propagateTraceHeaderCorsUrls: [/example\.com$/, 'https://example.com'],
+    });
+    const functionComparison = compareConfigIdentity(first, missingFunction);
+    expect(functionComparison.identical).toBe(false);
+    expect(functionComparison.differingOther).toContain('propagateTraceHeaderCorsUrls.2');
+  });
+
+  it('circular config is a SpectroConfigError, not a stack overflow', () => {
+    const circular: Record<string, unknown> = { serviceName: 'example-service' };
+    circular['self'] = circular;
+    expect(() => buildConfigIdentity(circular)).toThrow(SpectroConfigError);
+    expect(() => buildConfigIdentity(circular)).toThrow(/circular/);
+    const list: unknown[] = [];
+    list.push(list);
+    expect(() => buildConfigIdentity({ serviceName: 'example-service', list })).toThrow(/circular/);
+  });
+
+  it('setActiveInstance refuses to overwrite an existing record', () => {
+    const record = setActiveInstance(fakeGuard([]));
+    expect(() => setActiveInstance(fakeGuard([]))).toThrow(SpectroConfigError);
+    transitionInstanceState(record, 'shutdown');
+    expect(() => setActiveInstance(fakeGuard([]))).toThrow(/already registered/);
+  });
+
+  it('a malformed registry value (version skew) is treated as uninitialized', () => {
+    const registry = globalThis as Record<symbol, unknown>;
+    registry[REGISTRY_KEY] = { state: 'active', guard: 'not-a-guard' };
+    expect(getInstanceState()).toBe('uninitialized');
+    expect(diagnostics().spansStarted).toBe(0);
+    // Registration is not blocked by the malformed value.
+    expect(() => setActiveInstance(fakeGuard([]))).not.toThrow();
+    expect(getInstanceState()).toBe('active');
+  });
+
+  it('diagnostics stay readable and monotonic after shutdown', () => {
+    const store = new DiagnosticsStore();
+    store.increment('spansStarted', 7);
+    store.increment('shutdownDropped', 2);
+    const record = setActiveInstance(
+      fakeGuard([]),
+      buildConfigIdentity({ serviceName: 'example-service' }),
+      { diagnostics: store },
+    );
+    expect(diagnostics().spansStarted).toBe(7);
+    transitionInstanceState(record, 'shutting-down');
+    expect(diagnostics().spansStarted).toBe(7);
+    transitionInstanceState(record, 'shutdown');
+    const after = diagnostics();
+    expect(after.spansStarted).toBe(7);
+    expect(after.shutdownDropped).toBe(2);
   });
 });

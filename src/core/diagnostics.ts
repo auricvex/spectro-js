@@ -48,15 +48,26 @@ export function sanitizeExportError(error: unknown, status?: number): string {
   let resolvedStatus = status;
   if (typeof error === 'object' && error !== null) {
     const record = error as Record<string, unknown>;
-    if (typeof record['name'] === 'string' && SAFE_ERROR_NAME.test(record['name'])) {
-      name = record['name'];
+    // Each access is guarded: a throwing name/status getter must not
+    // turn error reporting into a new error.
+    try {
+      const rawName: unknown = record['name'];
+      if (typeof rawName === 'string' && SAFE_ERROR_NAME.test(rawName)) {
+        name = rawName;
+      }
+    } catch {
+      name = 'Error';
     }
     if (resolvedStatus === undefined) {
       for (const key of ['status', 'statusCode', 'code']) {
-        const value = record[key];
-        if (typeof value === 'number' && Number.isInteger(value)) {
-          resolvedStatus = value;
-          break;
+        try {
+          const value: unknown = record[key];
+          if (typeof value === 'number' && Number.isInteger(value)) {
+            resolvedStatus = value;
+            break;
+          }
+        } catch {
+          // Keep looking; the status is optional decoration.
         }
       }
     }
@@ -92,11 +103,6 @@ export class DiagnosticsStore {
       return;
     }
     this.#counters[counter] += Math.floor(by);
-  }
-
-  /** Alias for {@link increment}, for call sites that add a batch count. */
-  add(counter: CounterName, by: number): void {
-    this.increment(counter, by);
   }
 
   /** Read one counter without taking a full snapshot. */

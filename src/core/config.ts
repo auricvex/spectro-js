@@ -1,4 +1,4 @@
-import type { LogLevel, SamplingConfig } from '../types.js';
+import type { LogLevel, SamplingConfig, SamplingRule } from '../types.js';
 import { SpectroConfigError } from '../types.js';
 
 /**
@@ -29,26 +29,102 @@ export function validateRatio(ratio: number | undefined, field = 'sampling.ratio
   return ratio;
 }
 
-export function validateSamplingConfig(
-  sampling: SamplingConfig | undefined,
-): Required<Pick<SamplingConfig, 'ratio'>> & SamplingConfig {
-  if (sampling === undefined) {
-    return { ratio: 1, forceKeep: [] };
+/** Sampling config after validation: deep-copied and frozen. */
+export interface ValidatedSamplingConfig {
+  ratio: number;
+  forceKeep: readonly Readonly<SamplingRule>[];
+}
+
+const SAMPLING_RULE_KEYS: readonly string[] = ['spanName', 'route', 'attributes'];
+
+function validateSamplingRule(rule: SamplingRule): Readonly<SamplingRule> {
+  if (typeof rule !== 'object' || rule === null || Array.isArray(rule)) {
+    throw new SpectroConfigError('sampling.forceKeep rules must be objects');
   }
-  const ratio = validateRatio(sampling.ratio);
-  const forceKeep = sampling.forceKeep ?? [];
-  for (const rule of forceKeep) {
-    const criteria =
-      (rule.spanName === undefined ? 0 : 1) +
-      (rule.route === undefined ? 0 : 1) +
-      Object.keys(rule.attributes ?? {}).length;
-    if (criteria === 0) {
-      throw new SpectroConfigError(
-        'sampling.forceKeep rules must set at least one of spanName, route, or attributes',
-      );
+  for (const key of Object.keys(rule)) {
+    if (!SAMPLING_RULE_KEYS.includes(key)) {
+      throw new SpectroConfigError(`sampling.forceKeep rule has unknown key "${key}"`);
     }
   }
-  return { ratio, forceKeep };
+  const copy: { -readonly [K in keyof SamplingRule]: SamplingRule[K] } = {};
+  let criteria = 0;
+  for (const field of ['spanName', 'route'] as const) {
+    const value = rule[field];
+    if (value !== undefined) {
+      if (typeof value !== 'string' || value.trim().length === 0) {
+        throw new SpectroConfigError(`sampling.forceKeep rule ${field} must be a non-empty string`);
+      }
+      copy[field] = value;
+      criteria += 1;
+    }
+  }
+  if (rule.attributes !== undefined) {
+    const attributes = rule.attributes;
+    if (typeof attributes !== 'object' || attributes === null || Array.isArray(attributes)) {
+      throw new SpectroConfigError(
+        'sampling.forceKeep rule attributes must be an object of string, number, or boolean values',
+      );
+    }
+    const copiedAttributes: Record<string, string | number | boolean> = {};
+    for (const [key, value] of Object.entries(attributes)) {
+      if (
+        typeof value !== 'string' &&
+        typeof value !== 'boolean' &&
+        !(typeof value === 'number' && Number.isFinite(value))
+      ) {
+        throw new SpectroConfigError(
+          'sampling.forceKeep rule attributes must be string, number, or boolean values',
+        );
+      }
+      Object.defineProperty(copiedAttributes, key, {
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      criteria += 1;
+    }
+    copy.attributes = Object.freeze(copiedAttributes);
+  }
+  if (criteria === 0) {
+    throw new SpectroConfigError(
+      'sampling.forceKeep rules must set at least one of spanName, route, or attributes',
+    );
+  }
+  return Object.freeze(copy);
+}
+
+/**
+ * Validate sampling config. Wrong types (a null rule, a string ratio,
+ * non-scalar rule attributes) throw `SpectroConfigError` naming the
+ * field. The result is a deep copy, frozen: mutating the caller's
+ * config after init cannot change sampling behaviour.
+ */
+export function validateSamplingConfig(
+  sampling: SamplingConfig | undefined,
+): ValidatedSamplingConfig {
+  try {
+    if (sampling === undefined) {
+      return Object.freeze({ ratio: 1, forceKeep: Object.freeze([]) });
+    }
+    if (typeof sampling !== 'object' || sampling === null || Array.isArray(sampling)) {
+      throw new SpectroConfigError('sampling must be an object');
+    }
+    const ratio = validateRatio(sampling.ratio);
+    const forceKeep = sampling.forceKeep ?? [];
+    if (!Array.isArray(forceKeep)) {
+      throw new SpectroConfigError('sampling.forceKeep must be an array of rules');
+    }
+    return Object.freeze({
+      ratio,
+      forceKeep: Object.freeze(forceKeep.map((rule) => validateSamplingRule(rule))),
+    });
+  } catch (error) {
+    if (error instanceof SpectroConfigError) {
+      throw error;
+    }
+    throw new SpectroConfigError('sampling is malformed');
+  }
 }
 
 const LOG_LEVELS: readonly LogLevel[] = ['trace', 'debug', 'info', 'warn', 'error', 'fatal'];
@@ -90,12 +166,19 @@ export function normalizeEndpoint(endpoint: string, field = 'endpoint'): string 
   if (url.search.length > 0 || url.hash.length > 0) {
     throw new SpectroConfigError(`${field} must not contain a query string or fragment`);
   }
-  if (SIGNAL_SUFFIX.test(url.pathname)) {
+  const path = url.pathname.replace(/\/+$/, '');
+  // Check the suffix after trimming trailing slashes, so
+  // `/v1/traces//` cannot bypass the signal-suffix rejection.
+  if (SIGNAL_SUFFIX.test(path)) {
     throw new SpectroConfigError(
       `${field} is a base URL and must not end in /v1/traces, /v1/logs, or /v1/metrics`,
     );
   }
-  const path = url.pathname.replace(/\/+$/, '');
+  if (url.pathname.includes('//') || /%2f|%5c/i.test(url.pathname)) {
+    throw new SpectroConfigError(
+      `${field} must not contain empty path segments or encoded path separators`,
+    );
+  }
   return url.origin + path;
 }
 
@@ -128,32 +211,53 @@ export function isLocalOrPrivateHost(hostname: string): boolean {
   );
 }
 
+/** True only for localhost names and loopback addresses. */
+export function isLocalhostHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (host === 'localhost' || host.endsWith('.localhost') || host === '::1') {
+    return true;
+  }
+  const ipv4 = /^([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)$/.exec(host);
+  return ipv4 !== null && Number(ipv4[1]) === 127;
+}
+
 /**
- * Browser direct-endpoint rule: HTTPS, or HTTP on a local/private
- * host for development. Anything else throws at init.
+ * Browser direct-endpoint rule (spec section 5.2): HTTPS, or HTTP on
+ * localhost only. Private/LAN hosts are not widened in: a page served
+ * over HTTPS must not export telemetry over plaintext to the LAN.
+ * Anything else throws at init.
  */
 export function validateBrowserEndpoint(endpoint: string, field = 'endpoint'): string {
   const normalized = normalizeEndpoint(endpoint, field);
   const url = new URL(normalized);
-  if (url.protocol !== 'https:' && !isLocalOrPrivateHost(url.hostname)) {
-    throw new SpectroConfigError(
-      `${field} must use https (http is allowed only for localhost or private hosts)`,
-    );
+  if (url.protocol !== 'https:' && !isLocalhostHost(url.hostname)) {
+    throw new SpectroConfigError(`${field} must use https (http is allowed only for localhost)`);
   }
   return normalized;
 }
 
-/** Validate a relay base path such as `/__spectro`. */
+/**
+ * Validate a relay base path such as `/__spectro`. Empty segments
+ * (`//`), backslashes, dot segments (`.` / `..`, including encoded
+ * forms), encoded separators, whitespace, query, and fragment are
+ * rejected: the relay path is matched literally against request
+ * paths, so anything a proxy or router might normalize differently
+ * is a config error, not a silent mismatch.
+ */
 export function validateRelayPath(relayPath: string, field = 'relayPath'): string {
   const trimmed = typeof relayPath === 'string' ? relayPath.trim() : '';
-  if (
+  const segments = trimmed.startsWith('/') ? trimmed.slice(1).split('/') : [];
+  const invalid =
     !trimmed.startsWith('/') ||
     trimmed === '/' ||
     trimmed.endsWith('/') ||
-    /[?#\s]/.test(trimmed)
-  ) {
+    /[?#\s\\\u0000-\u001f\u007f]/.test(trimmed) ||
+    /%2f|%5c|%2e/i.test(trimmed) ||
+    segments.some((segment) => segment.length === 0 || segment === '.' || segment === '..');
+  if (invalid) {
     throw new SpectroConfigError(
-      `${field} must be an absolute path like '/__spectro' with no trailing slash, query, or fragment`,
+      `${field} must be an absolute path like '/__spectro' with no trailing slash, ` +
+        'empty or dot segments, backslashes, query, or fragment',
     );
   }
   return trimmed;
@@ -179,8 +283,23 @@ function parseKeyValueList(value: string, variableName: string): Record<string, 
       if (key.length === 0) {
         throw new Error('empty key');
       }
-      result[key] = entryValue;
-    } catch {
+      if (/[\r\n\u0000]/.test(key) || /[\r\n\u0000]/.test(entryValue)) {
+        // Decoded CR/LF in a header name or value is header
+        // injection; reject it naming the variable, never the value.
+        throw new SpectroConfigError(
+          `${variableName} is malformed: entries must not contain CR or LF`,
+        );
+      }
+      Object.defineProperty(result, key, {
+        value: entryValue,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    } catch (error) {
+      if (error instanceof SpectroConfigError) {
+        throw error;
+      }
       throw new SpectroConfigError(`${variableName} is malformed: invalid percent-encoding`);
     }
   }

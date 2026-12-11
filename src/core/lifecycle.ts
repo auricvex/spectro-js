@@ -36,8 +36,43 @@ function registry(): Registry {
   return globalThis as Registry;
 }
 
+/**
+ * Shape-check a registry value before trusting it. Duplicate module
+ * copies from a different spectro version (version skew) may have
+ * written a record this copy does not understand; a malformed record
+ * is treated as uninitialized rather than crashing or being trusted.
+ */
+function isInstanceRecord(value: unknown): value is InstanceRecord {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  if (
+    record['state'] !== 'active' &&
+    record['state'] !== 'shutting-down' &&
+    record['state'] !== 'shutdown'
+  ) {
+    return false;
+  }
+  if (typeof record['guard'] !== 'object' || record['guard'] === null) {
+    return false;
+  }
+  const identity = record['identity'];
+  if (typeof identity !== 'object' || identity === null) {
+    return false;
+  }
+  const identityRecord = identity as Record<string, unknown>;
+  return (
+    typeof identityRecord['scalars'] === 'object' &&
+    identityRecord['scalars'] !== null &&
+    typeof identityRecord['functions'] === 'object' &&
+    identityRecord['functions'] !== null
+  );
+}
+
 export function getInstanceRecord(): InstanceRecord | undefined {
-  return registry()[REGISTRY_KEY];
+  const raw: unknown = registry()[REGISTRY_KEY];
+  return isInstanceRecord(raw) ? raw : undefined;
 }
 
 export function setInstanceRecord(record: InstanceRecord): void {
@@ -45,7 +80,7 @@ export function setInstanceRecord(record: InstanceRecord): void {
 }
 
 export function clearInstanceRecord(): InstanceRecord | undefined {
-  const current = registry()[REGISTRY_KEY];
+  const current = getInstanceRecord();
   delete registry()[REGISTRY_KEY];
   return current;
 }
@@ -60,12 +95,25 @@ export function getInstanceState(): InstanceState {
   return getInstanceRecord()?.state ?? 'uninitialized';
 }
 
-/** Register a guard as the active instance (runtime `init()` path). */
+/**
+ * Register a guard as the active instance (runtime `init()` path).
+ * Refuses to overwrite an existing record in any state: duplicate
+ * `init()` must go through {@link decideInit} (return-existing or
+ * throw), and only the `/testing` reset may clear a record. A
+ * malformed registry value (version skew) does not block registration.
+ */
 export function setActiveInstance(
   guard: SpectroGuard,
   identity: ConfigIdentity = { scalars: {}, functions: {} },
   options: { diagnostics?: DiagnosticsStore; runtime?: string } = {},
 ): InstanceRecord {
+  const existing = getInstanceRecord();
+  if (existing !== undefined) {
+    throw new SpectroConfigError(
+      `spectro instance is already registered (state: ${existing.state}); ` +
+        'duplicate init must be decided before registration',
+    );
+  }
   const record: InstanceRecord = { guard, state: 'active', identity };
   if (options.diagnostics !== undefined) {
     record.diagnostics = options.diagnostics;
@@ -120,83 +168,131 @@ export const CRITICAL_CONFIG_FIELDS: readonly string[] = [
 ];
 
 export interface ConfigIdentity {
-  /** Scalar (and plain-data) fields, compared by value after merging. */
+  /**
+   * Plain-data fields flattened to dotted paths (`sveltekit.relayPath`,
+   * `propagateTraceHeaderCorsUrls.0`), compared by value. RegExp and
+   * other non-plain objects compare by string form.
+   */
   scalars: Record<string, unknown>;
-  /** Function fields, compared by presence, never identity. */
+  /** Function fields by dotted path, compared by presence, never identity. */
   functions: Record<string, boolean>;
+}
+
+function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+function isPlainObject(value: object): boolean {
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+function collectValue(
+  entry: unknown,
+  path: string,
+  identity: ConfigIdentity,
+  ancestors: Set<object>,
+): void {
+  if (entry === undefined) {
+    return;
+  }
+  if (typeof entry === 'function') {
+    setOwn(identity.functions, path, true);
+    return;
+  }
+  if (Array.isArray(entry)) {
+    if (ancestors.has(entry)) {
+      throw new SpectroConfigError(`config contains a circular reference at ${path}`);
+    }
+    // Length marker so `[]`, `[undefined]`, and an absent field differ.
+    setOwn(identity.scalars, path, `\u0000array:${entry.length}`);
+    ancestors.add(entry);
+    try {
+      for (let index = 0; index < entry.length; index += 1) {
+        let item: unknown;
+        try {
+          item = entry[index];
+        } catch {
+          throw new SpectroConfigError(`config field ${path}.${index} could not be read`);
+        }
+        collectValue(item, `${path}.${index}`, identity, ancestors);
+      }
+    } finally {
+      ancestors.delete(entry);
+    }
+    return;
+  }
+  if (typeof entry === 'object' && entry !== null) {
+    if (!isPlainObject(entry)) {
+      // RegExp, Date, and friends compare by string form, including
+      // when they appear inside arrays.
+      let text: string;
+      try {
+        text = String(entry);
+      } catch {
+        text = '\u0000unreadable';
+      }
+      setOwn(identity.scalars, path, text);
+      return;
+    }
+    if (ancestors.has(entry)) {
+      throw new SpectroConfigError(`config contains a circular reference at ${path}`);
+    }
+    setOwn(identity.scalars, path, '\u0000object');
+    ancestors.add(entry);
+    try {
+      collectIdentity(entry as Record<string, unknown>, path, identity, ancestors);
+    } finally {
+      ancestors.delete(entry);
+    }
+    return;
+  }
+  setOwn(identity.scalars, path, typeof entry === 'symbol' ? String(entry) : entry);
 }
 
 function collectIdentity(
   value: Record<string, unknown>,
   prefix: string,
   identity: ConfigIdentity,
-): Record<string, unknown> {
-  const scalars: Record<string, unknown> = {};
-  for (const [key, entry] of Object.entries(value)) {
+  ancestors: Set<object>,
+): void {
+  for (const key of Object.keys(value)) {
     const path = prefix.length > 0 ? `${prefix}.${key}` : key;
-    if (typeof entry === 'function') {
-      identity.functions[path] = true;
-    } else if (Array.isArray(entry)) {
-      scalars[key] = entry.map((item) =>
-        typeof item === 'object' && item !== null && !Array.isArray(item)
-          ? collectIdentity(item as Record<string, unknown>, path, identity)
-          : item,
-      );
-    } else if (
-      typeof entry === 'object' &&
-      entry !== null &&
-      Object.getPrototypeOf(entry) !== Object.prototype &&
-      Object.getPrototypeOf(entry) !== null
-    ) {
-      // RegExp and friends compare by string form.
-      scalars[key] = String(entry);
-    } else if (typeof entry === 'object' && entry !== null) {
-      scalars[key] = collectIdentity(entry as Record<string, unknown>, path, identity);
-    } else if (entry !== undefined) {
-      scalars[key] = entry;
+    let entry: unknown;
+    try {
+      entry = value[key];
+    } catch {
+      throw new SpectroConfigError(`config field ${path} could not be read`);
     }
+    collectValue(entry, path, identity, ancestors);
   }
-  return scalars;
 }
 
 /**
  * Build a comparable identity from a normalized config: plain data is
- * kept for value comparison, function fields (redactor, relayAuth,
- * consent function) are recorded by presence only.
+ * flattened to dotted paths for value comparison (nested fields such
+ * as `sveltekit.relayPath` included), array items are compared
+ * element-wise with RegExp/function items serialized or recorded by
+ * presence, and function fields (redactor, relayAuth, consent
+ * function) are recorded by presence only. A circular config is a
+ * `SpectroConfigError`, never a stack overflow.
  */
 export function buildConfigIdentity(config: Record<string, unknown>): ConfigIdentity {
+  if (typeof config !== 'object' || config === null || Array.isArray(config)) {
+    throw new SpectroConfigError('config must be an object');
+  }
   const identity: ConfigIdentity = { scalars: {}, functions: {} };
-  identity.scalars = collectIdentity(config, '', identity);
+  collectIdentity(config, '', identity, new Set([config]));
   return identity;
 }
 
-function deepEqual(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) {
-    return true;
-  }
-  if (Array.isArray(a) && Array.isArray(b)) {
-    return a.length === b.length && a.every((item, index) => deepEqual(item, b[index]));
-  }
-  if (
-    typeof a === 'object' &&
-    a !== null &&
-    typeof b === 'object' &&
-    b !== null &&
-    !Array.isArray(a) &&
-    !Array.isArray(b)
-  ) {
-    const aKeys = Object.keys(a);
-    const bKeys = Object.keys(b);
-    return (
-      aKeys.length === bKeys.length &&
-      aKeys.every(
-        (key) =>
-          key in b &&
-          deepEqual((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]),
-      )
-    );
-  }
-  return false;
+function isCriticalPath(path: string): boolean {
+  return CRITICAL_CONFIG_FIELDS.includes(path) || path.endsWith('.relayPath');
 }
 
 export interface ConfigComparison {
@@ -216,8 +312,8 @@ export function compareConfigIdentity(
   const differingOther: string[] = [];
   const scalarKeys = new Set([...Object.keys(previous.scalars), ...Object.keys(next.scalars)]);
   for (const key of scalarKeys) {
-    if (!deepEqual(previous.scalars[key], next.scalars[key])) {
-      if (CRITICAL_CONFIG_FIELDS.includes(key)) {
+    if (!Object.is(previous.scalars[key], next.scalars[key])) {
+      if (isCriticalPath(key)) {
         differingCritical.push(key);
       } else {
         differingOther.push(key);
