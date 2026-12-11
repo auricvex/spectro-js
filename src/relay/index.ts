@@ -7,7 +7,7 @@
  * `createRelayHandler()` lands in Phase 2 and currently throws a
  * clear not-yet-implemented error rather than faking forwarding.
  */
-import { notYetImplemented } from '../registry.js';
+import { notYetImplemented } from '../core/lifecycle.js';
 import type { Diagnostics } from '../types.js';
 
 export type { Diagnostics } from '../types.js';

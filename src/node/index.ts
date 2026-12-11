@@ -7,11 +7,11 @@
  * currently throws a clear not-yet-implemented error rather than
  * faking telemetry collection.
  */
-import { notYetImplemented } from '../registry.js';
+import { notYetImplemented } from '../core/lifecycle.js';
 import type { RelayLimits } from '../relay/index.js';
 import type { Attributes, Redactor, SamplingConfig, SpectroGuard } from '../types.js';
 
-export { captureException, diagnostics, logger, traced } from '../registry.js';
+export { captureException, diagnostics, logger, traced } from '../core/dispatch.js';
 export type { RelayLimits } from '../relay/index.js';
 export type {
   Attributes,

@@ -8,10 +8,10 @@
  * than faking telemetry collection. The browser configuration type
  * has no credential fields by construction.
  */
-import { notYetImplemented } from '../registry.js';
+import { notYetImplemented } from '../core/lifecycle.js';
 import type { Redactor, SpectroGuard } from '../types.js';
 
-export { captureException, diagnostics, logger, traced } from '../registry.js';
+export { captureException, diagnostics, logger, traced } from '../core/dispatch.js';
 export type {
   Attributes,
   AttributeValue,

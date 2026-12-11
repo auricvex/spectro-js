@@ -49,7 +49,7 @@
       },
       "suspicious": {
         "noExplicitAny": "error",
-        "noConsole": { "level": "warn", "options": { "allow": ["warn", "error"] } }
+        "noConsole": "error"
       },
       "complexity": {
         "noBannedTypes": "error"
@@ -68,6 +68,21 @@
     }
   },
   "overrides": [
+    {
+      "includes": ["src/core/config.ts", "src/core/console.ts"],
+      "linter": {
+        "rules": {
+          "suspicious": {
+            "noConsole": {
+              "level": "warn",
+              "options": {
+                "allow": ["warn", "error"]
+              }
+            }
+          }
+        }
+      }
+    },
     {
       "includes": ["scripts/**"],
       "linter": {

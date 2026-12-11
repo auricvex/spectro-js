@@ -408,15 +408,13 @@ describe('core/redaction-review-fixes', () => {
   it('keeps __proto__ as an own property without polluting prototypes', () => {
     const parsed = JSON.parse('{"__proto__":{"polluted":true},"a":1}') as Record<string, unknown>;
     const result = redactAttributes(parsed);
-    expect(Object.prototype.hasOwnProperty.call(result, '__proto__')).toBe(true);
+    expect(Object.hasOwn(result, '__proto__')).toBe(true);
     expect(result['a']).toBe(1);
     expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
     expect(Object.getPrototypeOf(result)).toBe(Object.prototype);
     const nested = redactValue('payload', parsed);
     expect(
-      typeof nested === 'object' &&
-        nested !== null &&
-        Object.prototype.hasOwnProperty.call(nested, '__proto__'),
+      typeof nested === 'object' && nested !== null && Object.hasOwn(nested, '__proto__'),
     ).toBe(true);
     expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
   });

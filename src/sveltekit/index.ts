@@ -13,7 +13,7 @@
  * pre-release scaffold. Phase 3 switches them to the
  * `@sveltejs/kit` types (an optional peer dependency).
  */
-import { notYetImplemented } from '../registry.js';
+import { notYetImplemented } from '../core/lifecycle.js';
 
 export type { NodeConfig, SvelteKitServerOptions } from '../node/index.js';
 

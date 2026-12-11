@@ -10,7 +10,7 @@
  * Phase 1 batch; `getCapturedTelemetry()` throws a clear
  * not-yet-implemented error until then.
  */
-import { clearActiveInstance, notYetImplemented } from '../registry.js';
+import { clearActiveInstance, notYetImplemented } from '../core/lifecycle.js';
 import type { Attributes } from '../types.js';
 
 export interface CapturedSpan {

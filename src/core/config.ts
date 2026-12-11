@@ -236,6 +236,21 @@ export function validateBrowserEndpoint(endpoint: string, field = 'endpoint'): s
   return normalized;
 }
 
+/** True when the string contains C0/C1-style control characters. */
+function hasControlCharacters(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasCrLfOrNul(value: string): boolean {
+  return value.includes('\r') || value.includes('\n') || value.includes('\u0000');
+}
+
 /**
  * Validate a relay base path such as `/__spectro`. Empty segments
  * (`//`), backslashes, dot segments (`.` / `..`, including encoded
@@ -251,7 +266,8 @@ export function validateRelayPath(relayPath: string, field = 'relayPath'): strin
     !trimmed.startsWith('/') ||
     trimmed === '/' ||
     trimmed.endsWith('/') ||
-    /[?#\s\\\u0000-\u001f\u007f]/.test(trimmed) ||
+    /[?#\s\\]/.test(trimmed) ||
+    hasControlCharacters(trimmed) ||
     /%2f|%5c|%2e/i.test(trimmed) ||
     segments.some((segment) => segment.length === 0 || segment === '.' || segment === '..');
   if (invalid) {
@@ -283,7 +299,7 @@ function parseKeyValueList(value: string, variableName: string): Record<string, 
       if (key.length === 0) {
         throw new Error('empty key');
       }
-      if (/[\r\n\u0000]/.test(key) || /[\r\n\u0000]/.test(entryValue)) {
+      if (hasCrLfOrNul(key) || hasCrLfOrNul(entryValue)) {
         // Decoded CR/LF in a header name or value is header
         // injection; reject it naming the variable, never the value.
         throw new SpectroConfigError(

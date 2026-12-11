@@ -105,7 +105,38 @@ describe('core/diagnostics', () => {
     expect(snapshot.lastExportError).toBeUndefined();
     snapshot.spansStarted = 999;
     expect(store.snapshot().spansStarted).toBe(3);
-    expect(Object.keys(store.snapshot()).length).toBe(26);
+    expect(Object.keys(store.snapshot()).sort()).toEqual([
+      'attributesTruncated',
+      'beaconFailures',
+      'beaconFlushes',
+      'consentDropped',
+      'errorsCaptured',
+      'errorsDeduped',
+      'errorsRateCapped',
+      'eventsEmitted',
+      'exportAttempts',
+      'exportDropped',
+      'exportFailures',
+      'initIgnored',
+      'logRecordsDroppedQueueFull',
+      'logRecordsEmitted',
+      'redactionErrors',
+      'redactionsApplied',
+      'relayRateLimited',
+      'relayRejected',
+      'relayRequests',
+      'relayUpstreamRejectedRecords',
+      'shutdownDropped',
+      'spansDroppedQueueFull',
+      'spansForceKept',
+      'spansSampledOut',
+      'spansStarted',
+      'valuesTruncated',
+    ]);
+    // lastExportError appears only once an export has failed.
+    store.setLastExportError(new Error('boom'), 500);
+    expect(Object.keys(store.snapshot()).length).toBe(27);
+    expect(store.snapshot().lastExportError).toBe('Error HTTP 500');
   });
 
   it('lastExportError is sanitized to name and HTTP status only', () => {
@@ -196,7 +227,7 @@ describe('core/config-review-fixes', () => {
     expect(() => parseOtlpHeaders('x-example=a%0d%0ainjected=b')).toThrow(/CR or LF/);
     expect(() => parseOtlpHeaders('x-example%0a=value')).toThrow(/CR or LF/);
     const parsed = parseOtlpHeaders('__proto__=example,x-example=1');
-    expect(Object.prototype.hasOwnProperty.call(parsed, '__proto__')).toBe(true);
+    expect(Object.hasOwn(parsed, '__proto__')).toBe(true);
     expect(Object.getPrototypeOf(parsed)).toBe(Object.prototype);
   });
 

@@ -9,7 +9,7 @@
  */
 
 import type { BrowserConfig } from '../browser/index.js';
-import { notYetImplemented } from '../registry.js';
+import { notYetImplemented } from '../core/lifecycle.js';
 import type { SpectroGuard } from '../types.js';
 
 export type { BrowserConfig } from '../browser/index.js';

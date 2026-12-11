@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-
+import { DiagnosticsStore } from '../../src/core/diagnostics.js';
 import { captureException, diagnostics, logger, traced } from '../../src/core/dispatch.js';
 import {
   buildConfigIdentity,
@@ -13,7 +13,6 @@ import {
   setActiveInstance,
   transitionInstanceState,
 } from '../../src/core/lifecycle.js';
-import { DiagnosticsStore } from '../../src/core/diagnostics.js';
 import type { Attributes, Logger, SpectroGuard } from '../../src/types.js';
 import { SpectroConfigError } from '../../src/types.js';
 
