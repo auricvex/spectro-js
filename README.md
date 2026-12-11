@@ -35,6 +35,16 @@ written — the `e2e/readme-setup` test extracts them from this
 README, builds a SvelteKit application around them, and proves
 browser telemetry reaches the upstream through the relay:
 
+> **Warning — anonymous relay:** as written below, the relay
+> accepts browser telemetry from anyone who can reach your site,
+> with no authentication. Rate limits, validation, redaction, and
+> canonicalization still apply, but they bound abuse rather than
+> prevent forged telemetry or upstream cost. That is the right
+> choice only for a public site with no sessions; if your
+> application has sessions, use the `relayAuth` form below
+> instead of `allowAnonymousRelay`. See
+> [Relay security](docs/relay-security.md).
+
 ```ts
 // src/instrumentation.server.ts
 import { init } from '@auricvex/spectro/node';
@@ -92,12 +102,14 @@ for the SvelteKit 3 and SvelteKit 2 syntax. For a Node.js
 service without SvelteKit, one `init()` is the whole setup;
 see [Node.js](#nodejs) below.
 
-> **Status: pre-release, Phase 3 (Node.js + browser + relay +
-> SvelteKit).** spectro is not yet published to npm and must not be
-> used in production. The Node.js, browser, relay, SvelteKit, and
-> testing entries are built in this repository and exercised by the
-> test and e2e suites; the table below states exactly what exists.
-> spectro never fakes telemetry collection.
+> **Status: pre-release; Phase 4 preparation (documentation and
+> release gates) is done and `0.1.0` is pending the maintainer's
+> one-time npm bootstrap.** spectro is not yet published to npm
+> and must not be used in production. The Node.js, browser,
+> relay, SvelteKit, and testing entries are built in this
+> repository and exercised by the test and e2e suites; the table
+> below states exactly what exists. spectro never fakes telemetry
+> collection.
 
 | Entry point                                                            | Status                                                                |
 | ---------------------------------------------------------------------- | --------------------------------------------------------------------- |

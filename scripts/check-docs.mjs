@@ -155,6 +155,19 @@ for (const line of configDoc.split('\n')) {
 // ---- 2. Typecheck every TypeScript example in docs/ ----------------
 
 const docFiles = walk('docs', '.md');
+// A fence the extractor below does not recognise (```typescript,
+// ```ts with trailing spaces, ...) would silently escape the
+// typecheck, so only the exact fence spellings in use are allowed.
+for (const file of docFiles) {
+  for (const line of read(file).split('\n')) {
+    if (line.startsWith('```') && !/^```(ts|sh|text)?$/.test(line)) {
+      failures.push(
+        `${file} has unrecognised code fence ${JSON.stringify(line)}; ` +
+          'use ```ts so the example is typechecked',
+      );
+    }
+  }
+}
 const snippets = [];
 for (const file of docFiles) {
   const source = read(file);

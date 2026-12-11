@@ -148,4 +148,5 @@ tag. Immediately afterwards, configure the Trusted Publisher for
 `@auricvex/spectro` on npmjs.com, delete the secret, and revoke the
 token. Every later release goes through the tag flow above. Until
 that bootstrap and the first tag happen, spectro remains
-pre-release: Phase 4 is not done and nothing is on npm.
+pre-release: Phase 4 preparation is done (see `RELEASING.md` for
+the first-release checklist) and nothing is on npm yet.
