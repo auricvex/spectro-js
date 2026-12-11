@@ -108,6 +108,17 @@ see [Node.js](#nodejs) below.
 | `@auricvex/spectro/relay`                                              | Phase 2: standalone same-origin relay handler                         |
 | `@auricvex/spectro/sveltekit` and `@auricvex/spectro/sveltekit/client` | Phase 3: server `handle`/`handleError`, client `init()`/`handleError` |
 
+## Documentation
+
+Guides and reference live in [`docs/`](docs/README.md): the
+[Node.js](docs/guides/node.md), [browser](docs/guides/browser.md),
+and [SvelteKit](docs/guides/sveltekit.md) guides, the
+[configuration reference](docs/configuration.md) (every option,
+checked in CI against the code), [privacy and
+defaults](docs/privacy.md), [relay security](docs/relay-security.md),
+and [migration and upgrade notes](docs/migration.md). Every
+TypeScript example in the documentation is typechecked in CI.
+
 ## Design contract
 
 - **One call per runtime.** Server: one `init()`. Browser: one
