@@ -316,7 +316,7 @@ export async function handle<E extends SpectroRequestEvent>(
     }
   }
 
-  const runResolve = (): Promise<Response> =>
+  const runResolve = (): Promise<Response> | Response =>
     resolve(
       event,
       injectionTraceparent === undefined

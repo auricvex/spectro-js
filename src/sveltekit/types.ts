@@ -53,6 +53,9 @@ export interface SpectroResolveOptions {
  * SvelteKit `resolve`, generic over the application's event
  * type so spectro's `handle` is assignable to Kit's `Handle`
  * (and composable with `sequence`) in both supported majors:
+ * The return is `Promise<Response> | Response` because Kit 2
+ * `resolve` returns `MaybePromise<Response>` while Kit 3
+ * returns `Promise<Response>`.
  * Kit's `resolve` accepts Kit's `RequestEvent`, and a
  * non-generic spectro resolve accepting only the structural
  * subset would not be assignable to it.
@@ -68,7 +71,7 @@ export interface SpectroResolveOptions {
 export type SpectroResolve<E extends SpectroRequestEvent = SpectroRequestEvent> = (
   event: E,
   options?: SpectroResolveOptions,
-) => Promise<Response>;
+) => Promise<Response> | Response;
 
 /** Input to spectro's server `handle`. */
 export interface SpectroHandleInput<E extends SpectroRequestEvent = SpectroRequestEvent> {

@@ -245,3 +245,40 @@ describe('sveltekit/client spectroNavigation (spec 10.6)', () => {
     expect(paths).toEqual(['/home', '/items/:id']);
   });
 });
+
+describe('sveltekit/navigation superseded navigations', () => {
+  it('A -> B -> cancel B reverts to the last confirmed pattern, not A', async () => {
+    const guard = init({ serviceName: 'example-service' });
+    const fake = fakeNavigationFunctions();
+    spectroNavigation(fake.beforeNavigate, fake.afterNavigate);
+    fake.after({ type: 'enter', from: null, to: { route: { id: '/home' } } });
+    fake.before(navigationTo('/a'));
+    let cancelled = false;
+    const navigationB = navigationTo('/b', {
+      cancel: () => {
+        cancelled = true;
+      },
+    });
+    fake.before(navigationB);
+    expect(await fetchSpanRoute(guard)).toBe('/b');
+    navigationB.cancel?.();
+    expect(cancelled).toBe(true);
+    expect(await fetchSpanRoute(guard)).toBe('/home');
+  });
+
+  it('stale afterNavigate for a superseded navigation is ignored', async () => {
+    const guard = init({ serviceName: 'example-service' });
+    const fake = fakeNavigationFunctions();
+    spectroNavigation(fake.beforeNavigate, fake.afterNavigate);
+    fake.after({ type: 'enter', from: null, to: { route: { id: '/home' } } });
+    const completeA = Promise.resolve();
+    const completeB = Promise.resolve();
+    fake.before(navigationTo('/a', { complete: completeA }));
+    fake.before(navigationTo('/b', { complete: completeB }));
+    // Stale confirmation for A arrives while B is pending.
+    fake.after(navigationTo('/a', { complete: completeA }));
+    expect(await fetchSpanRoute(guard)).toBe('/b');
+    fake.after(navigationTo('/b', { complete: completeB }));
+    expect(await fetchSpanRoute(guard)).toBe('/b');
+  });
+});

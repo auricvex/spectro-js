@@ -118,7 +118,9 @@ let wiredPair: { before: SpectroBeforeNavigate; after: SpectroAfterNavigate } | 
 let pendingRoutePattern: string | undefined;
 let hasPendingRoutePattern = false;
 /** In-flight navigation whose pattern is applied but unconfirmed. */
-let pendingNavigation: { token: number; previous: string | undefined } | undefined;
+let pendingNavigation:
+  | { token: number; previous: string | undefined; complete: Promise<unknown> | undefined }
+  | undefined;
 let navigationToken = 0;
 
 function onBeforeNavigate(navigation: SpectroNavigation): void {
@@ -130,7 +132,15 @@ function onBeforeNavigate(navigation: SpectroNavigation): void {
     }
     navigationToken += 1;
     const token = navigationToken;
-    pendingNavigation = { token, previous: currentRoutePattern() };
+    // A superseding navigation inherits the last CONFIRMED
+    // pattern as its revert target, not the unconfirmed
+    // destination of the navigation it replaced: A -> B ->
+    // cancel B must return to the page before A, never to A.
+    pendingNavigation = {
+      token,
+      previous: pendingNavigation?.previous ?? currentRoutePattern(),
+      complete: navigation.complete,
+    };
     // Apply the destination pattern now, not in afterNavigate:
     // load-function fetches run before the navigation completes,
     // and the browser navigation event fires from the history
@@ -171,6 +181,21 @@ function onBeforeNavigate(navigation: SpectroNavigation): void {
 
 function onAfterNavigate(navigation: SpectroNavigation): void {
   try {
+    // Token guard: a stale afterNavigate for a superseded
+    // navigation must not confirm or overwrite the pending
+    // navigation that replaced it. Kit passes different
+    // objects to before/afterNavigate but the same `complete`
+    // promise, so identity of that promise is the token.
+    if (
+      pendingNavigation !== undefined &&
+      pendingNavigation.complete !== undefined &&
+      typeof navigation === 'object' &&
+      navigation !== null &&
+      navigation.complete !== undefined &&
+      navigation.complete !== pendingNavigation.complete
+    ) {
+      return;
+    }
     // Confirmed: a late rejection of this navigation's complete
     // promise must not revert a pattern that is now current.
     pendingNavigation = undefined;

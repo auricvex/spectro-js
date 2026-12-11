@@ -451,7 +451,7 @@ describe('sveltekit/sequence-composition', () => {
         options?: {
           transformPageChunk?: (input: { html: string; done: boolean }) => string | undefined;
         },
-      ) => Promise<Response>;
+      ) => Promise<Response> | Response;
     }) => Promise<Response>;
     const appHandle: Handle = async ({ event, resolve }) => {
       appCalls += 1;
@@ -459,8 +459,9 @@ describe('sveltekit/sequence-composition', () => {
         transformPageChunk: ({ html }) => html.replace('<head>', '<head><!--app-->'),
       });
     };
-    // A minimal sequence(): transforms from outer handles compose
-    // with inner ones, as SvelteKit composes resolve options.
+    // A minimal sequence() mirroring SvelteKit: transforms run
+    // in reverse handler order (inner/app first, outer/spectro
+    // second), so the traceparent meta is injected last.
     const sequence =
       (...handles: Handle[]): Handle =>
       ({ event, resolve }) => {
@@ -474,7 +475,7 @@ describe('sveltekit/sequence-composition', () => {
               },
         ): Promise<Response> => {
           if (index === handles.length) {
-            return resolve(current, outer);
+            return Promise.resolve(resolve(current, outer));
           }
           const next = handles[index] as Handle;
           return next({
@@ -482,8 +483,8 @@ describe('sveltekit/sequence-composition', () => {
             resolve: (innerEvent, innerOptions) =>
               dispatch(index + 1, innerEvent, {
                 transformPageChunk: (chunk) => {
-                  const first = outer?.transformPageChunk?.(chunk) ?? chunk.html;
-                  return innerOptions?.transformPageChunk?.({ ...chunk, html: first }) ?? first;
+                  const first = innerOptions?.transformPageChunk?.(chunk) ?? chunk.html;
+                  return outer?.transformPageChunk?.({ ...chunk, html: first }) ?? first;
                 },
               }),
           });
