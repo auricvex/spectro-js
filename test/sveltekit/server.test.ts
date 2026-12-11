@@ -193,7 +193,16 @@ describe('sveltekit/native-spans', () => {
     );
     expect(duration).toHaveLength(1);
     expect(duration[0]?.attributes['http.route']).toBe('/users/[id]');
-    expect(JSON.stringify(upstream?.captured())).not.toContain('12345');
+    // Concrete IDs never appear in names, messages, or attributes.
+    // IDs and timestamps are excluded: their digits can contain
+    // the concrete ID by chance.
+    const captured = upstream?.captured();
+    const labelled = [
+      ...(captured?.spans ?? []).flatMap((span) => [span.name, span.attributes]),
+      ...(captured?.metrics ?? []).flatMap((metric) => [metric.name, metric.attributes]),
+      ...(captured?.logs ?? []).flatMap((log) => [log.message, log.attributes]),
+    ];
+    expect(JSON.stringify(labelled)).not.toContain('12345');
   });
 
   it('unsampled root: no meta injection, no transform supplied', async () => {
@@ -342,7 +351,12 @@ describe('sveltekit/native-tracing-off', () => {
     expect(spans[0]?.parentSpanId).toBe(parentSpanId);
     expect(spans[0]?.spanId).toBe(match?.[2]);
     expect(spans[0]?.attributes['http.response.status_code']).toBe(200);
-    expect(JSON.stringify(spans)).not.toContain('999');
+    // Concrete ID never appears in the span name or attributes.
+    // IDs and timestamps are excluded: their digits can contain
+    // the concrete ID by chance.
+    expect(
+      JSON.stringify({ name: spans[0]?.name, attributes: spans[0]?.attributes }),
+    ).not.toContain('999');
   });
 
   it('unsampled incoming traceparent: span not exported, no injection', async () => {

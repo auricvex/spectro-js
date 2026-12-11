@@ -134,7 +134,11 @@ describe('sveltekit/red-metrics-streaming', () => {
       'error.type': '5xx',
     });
     // Concrete IDs never appear in metric attributes.
-    expect(JSON.stringify(duration)).not.toContain('12345');
+    // Timestamps and values are excluded: their digits can
+    // contain the concrete ID by chance.
+    expect(
+      JSON.stringify(duration.map((metric) => [metric.name, metric.attributes])),
+    ).not.toContain('12345');
     const active = activeMetrics();
     expect(active[active.length - 1]?.value).toBe(0);
   });
