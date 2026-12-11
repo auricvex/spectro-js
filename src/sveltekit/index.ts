@@ -317,18 +317,26 @@ export async function handle(input: SpectroHandleInput): Promise<Response> {
   } catch {
     requestSignal = undefined;
   }
-  const observed = observeResponse(response, requestSignal, (outcome) => {
-    if (outcome.kind === 'complete') {
-      complete(response.status);
-    } else if (outcome.kind === 'aborted') {
-      // A HEAD response has no body to abort; adapters cancel
-      // the discarded body as a matter of course.
-      complete(response.status, method === 'HEAD' ? undefined : 'aborted');
-    } else {
-      recordDownstreamError(state, event, outcome.error, fallbackSpan);
-      complete(response.status, extractErrorInfo(outcome.error).name);
-    }
-  });
+  let observed: ReturnType<typeof observeResponse>;
+  try {
+    observed = observeResponse(response, requestSignal, (outcome) => {
+      if (outcome.kind === 'complete') {
+        complete(response.status);
+      } else if (outcome.kind === 'aborted') {
+        // A HEAD response has no body to abort; adapters cancel
+        // the discarded body as a matter of course.
+        complete(response.status, method === 'HEAD' ? undefined : 'aborted');
+      } else {
+        recordDownstreamError(state, event, outcome.error, fallbackSpan);
+        complete(response.status, extractErrorInfo(outcome.error).name);
+      }
+    });
+  } catch {
+    // Observation must never break the response: complete now
+    // and return the original untouched.
+    complete(response.status);
+    return response;
+  }
   if (!observed.streaming) {
     complete(response.status);
   }
