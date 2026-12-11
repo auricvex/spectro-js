@@ -1,0 +1,65 @@
+name: E2E
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    name: E2E sample app (${{ matrix.browser }}, Node 24.24.0)
+    runs-on: ubuntu-latest
+    # Node is pinned exactly (spec 14.1). The e2e matrix runs on the
+    # current LTS only: the 22.15.0 floor is covered by the check,
+    # test, and package workflows, and tripling the browser matrix
+    # per Node version buys no browser-behaviour evidence.
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Enable Corepack (pnpm from packageManager field)
+        run: corepack enable
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24.24.0"
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Resolve Playwright version
+        id: playwright
+        run: echo "version=$(pnpm exec playwright --version | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-${{ matrix.browser }}
+      - name: Install Playwright browser and system dependencies
+        run: pnpm exec playwright install --with-deps ${{ matrix.browser }}
+      - name: Build library and example app
+        run: |
+          pnpm build
+          pnpm --filter @auricvex/spectro-example-sveltekit build
+      - name: Typecheck e2e suite
+        run: pnpm typecheck:e2e
+      - name: Run e2e (${{ matrix.browser }})
+        run: pnpm exec playwright test --project=${{ matrix.browser }}
+      - name: Upload Playwright traces and report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-${{ matrix.browser }}
+          path: |
+            e2e/test-results
+            e2e/playwright-report
+          retention-days: 7
+          if-no-files-found: ignore
