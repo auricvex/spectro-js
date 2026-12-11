@@ -36,6 +36,13 @@ Server-only assertions (native spans, RED metrics, relay auth,
 Kit 2 smoke) run once on Chromium and skip with a stated reason on
 Firefox/WebKit; browser behaviour (full path, consent, redaction,
 errors, base path, pagehide/tab-close/bfcache) runs on all three.
+`readme-setup.spec.ts` (spec 12.3 `e2e/readme-setup`) is likewise
+Chromium-only: it extracts the three Quick start files and the
+SvelteKit 3 `vite.config.ts` from the root README, scaffolds a
+minimal application around them under
+`examples/sveltekit/readme-verbatim/` (generated, gitignored),
+typechecks and builds it, and proves browser telemetry reaches
+the fake upstream through the relay those files configure.
 
 Retries are zero on purpose: tab-close and bfcache results are
 evidence per browser, and weakening a section 12.2 case requires a

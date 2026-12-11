@@ -71,7 +71,7 @@ jobs:
     # Node builtins), as in the former package workflow. The
     # clean-consumer job below additionally installs the packed
     # tarball on the Node floor.
-    name: Build, publint, attw, tarball, bundle gate, smoke
+    name: Build, publint, attw, tarball, bundle gate, smoke, TS consumer
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -94,19 +94,31 @@ jobs:
 
   consumer:
     # Deviation from the template: the floor verified here is
-    # spectro's 22.15.0, not the template's 22.12.0.
-    name: Clean consumer (Node 22.15.0 floor)
+    # spectro's 22.15.0, not the template's 22.12.0. Spec 12.1 also
+    # requires the clean consumer on current LTS, so both exact
+    # pins run; the job asserts process.version matches the pin, so
+    # a setup-node drift cannot silently weaken the floor claim.
+    # TypeScript consumer compatibility (TS 5.0 floor + current TS)
+    # runs inside `pnpm package` above via
+    # scripts/check-ts-consumer.mjs against the same tarball shape.
+    name: Clean consumer (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["22.15.0", "24.24.0"]
     steps:
       - uses: actions/download-artifact@v8
         with:
           name: package-tarball
       - uses: actions/setup-node@v7
         with:
-          node-version: "22.15.0"
-      - name: Install tarball into a clean project and import every entry
+          node-version: ${{ matrix.node }}
+      - name: Install tarball into a clean project and run every entry
+        env:
+          EXPECTED_NODE: v${{ matrix.node }}
         run: |
           mkdir consumer && cd consumer
           npm init -y > /dev/null
@@ -114,17 +126,35 @@ jobs:
           npm install --no-audit --no-fund --ignore-scripts ../*.tgz @opentelemetry/api@1.10.0
           node --input-type=module <<'EOF'
           import { logger, traced } from '@auricvex/spectro';
-          import { diagnostics } from '@auricvex/spectro/node';
+          import { diagnostics, init } from '@auricvex/spectro/node';
           import '@auricvex/spectro/browser';
           import '@auricvex/spectro/sveltekit';
           import '@auricvex/spectro/sveltekit/client';
-          import '@auricvex/spectro/relay';
+          import { createRelayHandler } from '@auricvex/spectro/relay';
           import { resetSpectroForTests } from '@auricvex/spectro/testing';
 
-          logger.info('consumer smoke');
-          const value = await traced('consumer.operation', async () => 42);
+          if (process.version !== process.env.EXPECTED_NODE) {
+            throw new Error(
+              `expected Node ${process.env.EXPECTED_NODE}, running ${process.version}`,
+            );
+          }
+          // No endpoint: console-only mode, still a real init/run/
+          // shutdown cycle on this Node version, not import-only.
+          const guard = init({ serviceName: 'example-service' });
+          const value = await traced('consumer.operation', async () => {
+            logger.info('consumer smoke');
+            return 42;
+          });
           if (value !== 42) throw new Error('traced returned wrong value');
-          if (diagnostics().spansStarted !== 0) throw new Error('diagnostics not zero');
+          if (diagnostics().spansStarted < 1) throw new Error('no span started');
+          const relay = createRelayHandler({
+            serviceName: 'example-service',
+            trustedOrigin: 'https://example.com',
+            upstreamEndpoint: 'https://example.com',
+            allowAnonymous: true,
+          });
+          if (typeof relay !== 'function') throw new Error('relay handler is not a function');
+          await guard.shutdown();
           await resetSpectroForTests();
           console.log('clean consumer OK on', process.version);
           EOF

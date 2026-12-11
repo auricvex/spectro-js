@@ -47,13 +47,10 @@ function scrubbedEnv(): Record<string, string> {
   return env;
 }
 
-export interface ExampleApp {
-  variant: ExampleVariant;
+export interface BuiltApp {
   /** Origin, e.g. http://127.0.0.1:4173 (no base path). */
   origin: string;
-  /** Base path prefix: '' or '/base'. */
-  basePath: string;
-  /** origin + basePath, no trailing slash. */
+  /** origin + base path, no trailing slash. */
   baseURL: string;
   upstream: FakeUpstream;
   /** Captured app stdout/stderr, for failure diagnosis. */
@@ -62,6 +59,12 @@ export interface ExampleApp {
   stop(): Promise<void>;
   /** Stop the app and close the upstream. */
   dispose(): Promise<void>;
+}
+
+export interface ExampleApp extends BuiltApp {
+  variant: ExampleVariant;
+  /** Base path prefix: '' or '/base'. */
+  basePath: string;
 }
 
 export interface StartExampleOptions {
@@ -110,16 +113,22 @@ async function waitForTcp(port: number, child: ChildProcess, output: () => strin
   }
 }
 
-export async function startExample(options: StartExampleOptions = {}): Promise<ExampleApp> {
-  const variant = options.variant ?? 'kit3';
-  const allowAnonymousRelay = options.allowAnonymousRelay ?? true;
-  const basePath = variant === 'kit3-base' ? '/base' : '';
+/**
+ * Start an already-built adapter-node app directory against a fresh
+ * fake upstream. Used for the example variants and for the
+ * README-verbatim app built by e2e/readme-setup.spec.ts.
+ */
+export async function startBuiltApp(
+  buildDir: string,
+  options: { basePath?: string; env?: Record<string, string> } = {},
+): Promise<BuiltApp> {
+  const basePath = options.basePath ?? '';
   const upstream = await startFakeUpstream();
   const port = await freePort();
   const origin = `http://127.0.0.1:${port}`;
 
   let captured = '';
-  const child = spawn(process.execPath, [BUILD_DIRS[variant]], {
+  const child = spawn(process.execPath, [buildDir], {
     cwd: repoRoot,
     env: {
       ...scrubbedEnv(),
@@ -130,10 +139,7 @@ export async function startExample(options: StartExampleOptions = {}): Promise<E
       // trusted origin must match the browser origin exactly.
       ORIGIN: origin,
       OTEL_EXPORTER_OTLP_ENDPOINT: upstream.url,
-      EXAMPLE_ALLOW_ANONYMOUS_RELAY: allowAnonymousRelay ? '1' : '0',
-      EXAMPLE_BASE_PATH: basePath,
-      ...(variant === 'kit3-notracing' ? { EXAMPLE_NATIVE_TRACING: '0' } : {}),
-      ...(variant === 'kit3-relaypath' ? { EXAMPLE_RELAY_PATH: '/telemetry' } : {}),
+      ...options.env,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -174,9 +180,7 @@ export async function startExample(options: StartExampleOptions = {}): Promise<E
   }
 
   return {
-    variant,
     origin,
-    basePath,
     baseURL: `${origin}${basePath}`,
     upstream,
     output: () => captured,
@@ -188,9 +192,25 @@ export async function startExample(options: StartExampleOptions = {}): Promise<E
   };
 }
 
+export async function startExample(options: StartExampleOptions = {}): Promise<ExampleApp> {
+  const variant = options.variant ?? 'kit3';
+  const allowAnonymousRelay = options.allowAnonymousRelay ?? true;
+  const basePath = variant === 'kit3-base' ? '/base' : '';
+  const app = await startBuiltApp(BUILD_DIRS[variant], {
+    basePath,
+    env: {
+      EXAMPLE_ALLOW_ANONYMOUS_RELAY: allowAnonymousRelay ? '1' : '0',
+      EXAMPLE_BASE_PATH: basePath,
+      ...(variant === 'kit3-notracing' ? { EXAMPLE_NATIVE_TRACING: '0' } : {}),
+      ...(variant === 'kit3-relaypath' ? { EXAMPLE_RELAY_PATH: '/telemetry' } : {}),
+    },
+  });
+  return { ...app, variant, basePath };
+}
+
 /** Wait until captured telemetry satisfies `check` (batch delay is 5s). */
 export async function waitForTelemetry(
-  app: ExampleApp,
+  app: BuiltApp,
   check: (captured: CapturedTelemetry) => boolean,
   description: string,
   timeoutMs = 30_000,

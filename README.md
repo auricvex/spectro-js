@@ -8,22 +8,89 @@ diagnostics that explain everything that was dropped. No
 auto-instrumentation patching your libraries, no config file, no
 build plugin, and no credentials anywhere near browser code.
 
-```ts
-import { init, logger, traced } from '@auricvex/spectro/node';
+## Quick start
 
-init({ serviceName: 'example-service' });
-
-await traced('example.operation', async () => {
-  logger.info('operation complete', { 'example.outcome': 'ok' });
-});
+```sh
+pnpm add @auricvex/spectro @opentelemetry/api
 ```
 
-Endpoint and credentials come from the environment, never from code:
+`@opentelemetry/api` is a peer dependency, so the application and
+spectro share exactly one API instance. Node.js `>=22.15.0` is
+required. spectro is not yet published to npm (see Status below);
+until the first `0.1.0` release, use the package from this
+repository's workspace.
+
+Endpoint and credentials come from the environment, never from
+code:
 
 ```sh
 OTEL_EXPORTER_OTLP_ENDPOINT=https://example.com/otel
 OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer%20<token>  # server env only
 ```
+
+### SvelteKit: the three files
+
+These three files are the complete integration, exactly as
+written — the `e2e/readme-setup` test extracts them from this
+README, builds a SvelteKit application around them, and proves
+browser telemetry reaches the upstream through the relay:
+
+```ts
+// src/instrumentation.server.ts
+import { init } from '@auricvex/spectro/node';
+
+init({
+  serviceName: 'example-service',
+  // endpoint + credentials come from OTEL_EXPORTER_OTLP_* env vars.
+  sveltekit: {
+    // Public site: browser telemetry is accepted anonymously
+    // (the relay still rate-limits, validates, redacts, and
+    // canonicalizes it). If your application has sessions,
+    // replace this with relayAuth validating them, below; with
+    // neither option set, the relay fails closed.
+    allowAnonymousRelay: true,
+  },
+});
+```
+
+```ts
+// src/hooks.server.ts
+import { handle, handleError } from '@auricvex/spectro/sveltekit';
+
+export { handle, handleError };
+```
+
+```ts
+// src/hooks.client.ts
+import { init, handleError } from '@auricvex/spectro/sveltekit/client';
+
+init({ serviceName: 'example-service' }); // relay defaults to /__spectro
+export { handleError };
+```
+
+For an application with sessions, replace `allowAnonymousRelay`
+with a `relayAuth` callback that validates the session properly
+(signature, expiry, revocation) and returns `false` to reject,
+or `{ subjectId }` with an opaque user ID to accept:
+
+```ts
+// inside init({ sveltekit: { ... } }) in instrumentation.server.ts
+relayAuth: async (request) => {
+  const session = await getSession(request); // application code
+  return session ? { subjectId: session.userId } : false;
+},
+```
+
+spectro never derives identity from cookies itself, and
+`relayAuth` is the one and only auth point for relay traffic.
+If both `relayAuth` and `allowAnonymousRelay` are set, auth
+wins and anonymous mode is ignored, so set exactly one.
+
+Native tracing must also be enabled in application config —
+see [Native tracing configuration](#native-tracing-configuration)
+for the SvelteKit 3 and SvelteKit 2 syntax. For a Node.js
+service without SvelteKit, one `init()` is the whole setup;
+see [Node.js](#nodejs) below.
 
 > **Status: pre-release, Phase 3 (Node.js + browser + relay +
 > SvelteKit).** spectro is not yet published to npm and must not be
@@ -78,17 +145,6 @@ creates spans into the void — silent data loss, the worst outcome for
 an observability library. Node.js `>=22.15.0` is required, and
 `@opentelemetry/api` is a peer dependency so the application and
 spectro share exactly one API instance.
-
-## Install
-
-Not yet published to npm. The first release will be `0.1.0`; until
-then, use the package from this repository's workspace (see
-[`examples/node`](examples/node) for a runnable example). The
-intended install, once published, is:
-
-```sh
-pnpm add @auricvex/spectro @opentelemetry/api
-```
 
 ## Node.js
 
@@ -332,39 +388,17 @@ hosted elsewhere, and leave the server entry unused.
 
 ### The three files
 
-```ts
-// src/instrumentation.server.ts
-import { init } from '@auricvex/spectro/node';
-
-init({
-  serviceName: 'example-service',
-  // endpoint + credentials come from OTEL_EXPORTER_OTLP_* env vars.
-  sveltekit: {
-    // Relay auth: validate the app session. Omit +
-    // allowAnonymousRelay unset => relay fail-closed.
-    relayAuth: async (request) => {
-      const session = await getSession(request); // app code
-      return session ? { subjectId: session.userId } : false;
-    },
-  },
-});
-```
-
-`getSession` is application code: validate the session properly
-(signature, expiry, revocation) and return `false` to reject, or
-`{ subjectId }` with an opaque user ID to accept. spectro never
-derives identity from cookies itself. The relay is fail-closed
-by default: with neither `relayAuth` nor an explicit
-`allowAnonymousRelay: true`, every relay request is rejected.
-Anonymous mode is the deliberate public-site opt-in; if both are
-set, auth wins and anonymous is ignored, so set exactly one.
-
-```ts
-// src/hooks.server.ts
-import { handle, handleError } from '@auricvex/spectro/sveltekit';
-
-export { handle, handleError };
-```
+The canonical three files live in [Quick start](#quick-start)
+above and are exercised verbatim by the `e2e/readme-setup`
+test; they are not repeated here, so the copies cannot drift.
+The client `init()` takes the browser options from the Browser
+section below — including the consent gate (`enabled`, then
+`setEnabled()` at runtime) — with the relay defaulting to
+`/__spectro` on the same origin. If
+`instrumentation.server.ts` is missing, the server `handle`
+passes application requests through uninstrumented and answers
+relay paths with `503`, with a warning naming the missing
+file — never a crash.
 
 Composing with application hooks uses SvelteKit's `sequence`,
 spectro first so relay interception and RED timing wrap the whole
@@ -380,33 +414,16 @@ export const handle = sequence(spectroHandle, appHandle);
 export { handleError };
 ```
 
-```ts
-// src/hooks.client.ts
-import { init, handleError } from '@auricvex/spectro/sveltekit/client';
-
-init({ serviceName: 'example-service' }); // relay defaults to /__spectro
-export { handleError };
-```
-
-The client `init()` takes the browser options from the Browser
-section below — including the consent gate (`enabled`, then
-`setEnabled()` at runtime) — with the relay defaulting to
-`/__spectro` on the same origin. That is the complete
-integration. If `instrumentation.server.ts` is missing, the
-server `handle` passes application requests through
-uninstrumented and answers relay paths with `503`, with a warning
-naming the missing file — never a crash.
-
-Runnable versions of exactly this wiring are in
+Runnable versions of this wiring, with e2e-only environment
+variants (anonymous relay, base path, native-tracing-off,
+custom relay path), a consent-cookie demo on the client, and a
+demo-only `relayAuth` with a fixed, clearly fake session token
+so the e2e suite can exercise it, are in
 [`examples/sveltekit`](examples/sveltekit) (SvelteKit 3) and
 [`examples/sveltekit-kit2`](examples/sveltekit-kit2) (the same
-application source on SvelteKit 2.70.4). The examples add
-e2e-only environment variants (anonymous relay, base path,
-native-tracing-off, custom relay path), a consent-cookie demo on
-the client, and a demo-only `relayAuth` with a fixed, clearly
-fake session token so the e2e suite can exercise it. **Never
-deploy or copy that demo auth** — a real application validates
-its own session in `relayAuth`, as above.
+application source on SvelteKit 2.70.4). **Never deploy or copy
+that demo auth** — a real application validates its own session
+in `relayAuth`, as in Quick start.
 
 ### Native tracing configuration
 
@@ -617,7 +634,10 @@ Firefox, and WebKit, and the matrix is green on all three.
 Browser behaviour (full path, consent, redaction, errors, base
 path, page-hide and tab-close flush, back-forward navigation)
 runs on every browser; server-only assertions (native spans, RED
-metrics, relay auth, the SvelteKit 2 smoke) run once on Chromium
+metrics, relay auth, the SvelteKit 2 smoke, and the
+`e2e/readme-setup` test that extracts the Quick start three files
+from this README and builds a real application around them) run
+once on Chromium
 and skip with a stated reason on Firefox and WebKit, so those
 server claims are not per-browser claims. Final flush on real
 tab close is tested in Chromium, Firefox, and WebKit (the
