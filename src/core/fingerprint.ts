@@ -1,0 +1,134 @@
+import { type RedactionOptions, redactString } from './redaction.js';
+
+/**
+ * Error fingerprinting: a stable hash of error name + normalized
+ * message + top stack frame, so repeat occurrences of the same bug
+ * dedupe even when IDs, numbers, and URLs in the message change.
+ */
+
+export interface ErrorInfo {
+  name: string;
+  message: string;
+  stack?: string;
+}
+
+/** Extract name/message/stack from anything thrown. Never throws. */
+export function extractErrorInfo(error: unknown): ErrorInfo {
+  if (error instanceof Error) {
+    const info: ErrorInfo = {
+      name: error.name.length > 0 ? error.name : 'Error',
+      message: error.message,
+    };
+    if (typeof error.stack === 'string' && error.stack.length > 0) {
+      info.stack = error.stack;
+    }
+    return info;
+  }
+  if (typeof error === 'string') {
+    return { name: 'Error', message: error };
+  }
+  if (typeof error === 'object' && error !== null) {
+    const record = error as Record<string, unknown>;
+    const name = typeof record['name'] === 'string' ? record['name'] : 'Error';
+    const message = typeof record['message'] === 'string' ? record['message'] : 'Unknown error';
+    const info: ErrorInfo = { name, message };
+    if (typeof record['stack'] === 'string') {
+      info.stack = record['stack'];
+    }
+    return info;
+  }
+  return { name: 'Error', message: 'Unknown error' };
+}
+
+const UUID = /\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/g;
+const URL_LIKE = /(?:[A-Za-z][A-Za-z0-9+.-]*:\/\/|\/)[^\s"'<>\])}]+/g;
+const LONG_HEX = /\b[0-9a-fA-F]{16,}\b/g;
+const NUMBER = /\b[0-9]+(?:\.[0-9]+)?\b/g;
+
+/**
+ * Normalize an error message for fingerprinting: secrets and emails
+ * are redacted first, then URLs, UUIDs, long hex strings, and numbers
+ * are scrubbed to placeholders and whitespace is collapsed.
+ */
+export function normalizeErrorMessage(message: string, options: RedactionOptions = {}): string {
+  return redactString(message, options)
+    .replace(/\?\[REDACTED\]/g, '?')
+    .replace(URL_LIKE, '[URL]')
+    .replace(UUID, '[UUID]')
+    .replace(LONG_HEX, '[HEX]')
+    .replace(NUMBER, '#')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * The top stack frame as `function@file` with line/column and query
+ * removed, or an empty string when no frame can be parsed. The origin
+ * of a URL file is stripped so the same build fingerprints the same
+ * across hosts.
+ */
+export function topStackFrame(stack: string | undefined): string {
+  if (stack === undefined) {
+    return '';
+  }
+  for (const line of stack.split('\n')) {
+    const trimmed = line.trim();
+    // V8: "at fn (file:line:col)" / "at file:line:col"
+    // Firefox/Safari: "fn@file:line:col"
+    const v8 = /^at\s+(?:(.+?)\s+\()?(.+?)(?::[0-9]+(?::[0-9]+)?)?\)?$/.exec(trimmed);
+    const atSign = /^([^@\s]+)@(.+?)(?::[0-9]+(?::[0-9]+)?)?$/.exec(trimmed);
+    const match = trimmed.startsWith('at ') ? v8 : atSign;
+    if (match === null) {
+      continue;
+    }
+    const fn = (match[1] ?? '').trim() || '<anonymous>';
+    let file = (match[2] ?? '').trim();
+    if (file.length === 0 || file === '<anonymous>') {
+      continue;
+    }
+    file = file.replace(/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/]+/, '');
+    file = file.split(/[?#]/)[0] ?? file;
+    return `${fn}@${file}`;
+  }
+  return '';
+}
+
+function cyrb53(text: string, seed: number): number {
+  let h1 = 0xdeadbeef ^ seed;
+  let h2 = 0x41c6ce57 ^ seed;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text.charCodeAt(index);
+    h1 = Math.imul(h1 ^ char, 2654435761);
+    h2 = Math.imul(h2 ^ char, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return 4294967296 * (2097151 & h2) + (h1 >>> 0);
+}
+
+/**
+ * Fingerprint an error as 16 lowercase hex characters. Synchronous
+ * and dependency-free so it runs identically in Node and the browser.
+ */
+export function errorFingerprint(error: unknown, options: RedactionOptions = {}): string {
+  const info = extractErrorInfo(error);
+  const material = [
+    info.name,
+    normalizeErrorMessage(info.message, options),
+    topStackFrame(info.stack),
+  ].join('\n');
+  const first = cyrb53(material, 0);
+  const second = cyrb53(material, 1);
+  const hex = (value: number): string => Math.floor(value).toString(16).padStart(14, '0').slice(-8);
+  return hex(first) + hex(second);
+}
+
+/** Redact a stack trace and truncate it to 8192 characters. */
+export function redactStackTrace(stack: string, options: RedactionOptions = {}): string {
+  const redacted = redactString(stack, options);
+  if (redacted.length <= 8192) {
+    return redacted;
+  }
+  options.diagnostics?.increment('valuesTruncated');
+  return `${redacted.slice(0, 8192 - '[TRUNCATED]'.length)}[TRUNCATED]`;
+}
