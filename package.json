@@ -91,7 +91,8 @@
     "@opentelemetry/sdk-logs": "^3.1.2",
     "@opentelemetry/sdk-metrics": "^3.1.2",
     "@opentelemetry/sdk-trace": "^3.1.2",
-    "@opentelemetry/semantic-conventions": "^1.45.0"
+    "@opentelemetry/semantic-conventions": "^1.45.0",
+    "web-vitals": "6.2.3"
   },
   "peerDependencies": {
     "@opentelemetry/api": "^1.10.0",

@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 
-import { init as browserInit, setEnabled, setUser } from '../src/browser/index.js';
 import { createRelayHandler } from '../src/relay/index.js';
 import {
   handleError as clientHandleError,
@@ -10,14 +9,6 @@ import {
 import { handle, handleError } from '../src/sveltekit/index.js';
 
 describe('unbuilt entries fail honestly, never fake functionality', () => {
-  it('browser init/setUser/setEnabled name Phase 2', () => {
-    expect(() => browserInit({ serviceName: 'example-service' })).toThrow(
-      /not yet implemented.*Phase 2/,
-    );
-    expect(() => setUser({ id: 'example-user' })).toThrow(/not yet implemented.*Phase 2/);
-    expect(() => setEnabled(true)).toThrow(/not yet implemented.*Phase 2/);
-  });
-
   it('relay handler names Phase 2', () => {
     expect(() =>
       createRelayHandler({
