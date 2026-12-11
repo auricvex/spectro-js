@@ -382,7 +382,7 @@ export class NodeInstance implements SpectroGuard {
         logs: this.#logQueue?.depth ?? 0,
       }),
       resetForTests: async () => {
-        await this.shutdown();
+        await this.shutdown(2000);
         if (getInstanceRecord()?.guard === this) {
           clearInstanceRecord();
         }

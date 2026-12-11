@@ -338,3 +338,113 @@ describe('node/sdk-disabled', () => {
     expect(consoleCapture.stderr.join('')).not.toContain('no OTLP endpoint configured');
   });
 });
+
+describe('node/internal-seam-and-globals', () => {
+  let consoleCapture: ConsoleCapture;
+  let upstream: FakeUpstream | undefined;
+
+  beforeEach(() => {
+    isolateEnv();
+    consoleCapture = captureConsole();
+  });
+
+  afterEach(async () => {
+    await resetInstance();
+    consoleCapture.restore();
+    restoreEnv();
+    await upstream?.close();
+    upstream = undefined;
+  });
+
+  it('capture sink receives redacted batches in console-only mode (testing seam)', async () => {
+    const { setCaptureSinkForTests } = await import('../../src/node/internal.js');
+    const capturedSpans: string[] = [];
+    const capturedLogs: string[] = [];
+    const capturedMetrics: string[] = [];
+    setCaptureSinkForTests({
+      onSpans: (spans) => {
+        for (const span of spans) {
+          capturedSpans.push(`${span.name}:${JSON.stringify(span.attributes)}`);
+        }
+      },
+      onLogs: (logs) => {
+        for (const log of logs) {
+          capturedLogs.push(String(log.body));
+        }
+      },
+      onMetrics: (metrics) => {
+        for (const scope of metrics.scopeMetrics) {
+          for (const metric of scope.metrics) {
+            capturedMetrics.push(metric.descriptor.name);
+          }
+        }
+      },
+    });
+    const guard = init({ serviceName: 'example-service', shutdownSignals: false });
+    await guard.traced('seam.span', async () => undefined, {
+      attributes: { password: 'secret-seam' },
+    });
+    guard.logger.info('seam log');
+    await guard.flush();
+    expect(capturedSpans.join(' ')).toContain('seam.span');
+    expect(capturedSpans.join(' ')).not.toContain('secret-seam');
+    expect(capturedLogs).toContain('seam log');
+    expect(capturedMetrics).toContain('spectro.node.heap.used');
+  });
+
+  it('universal root traced/logger dispatch to the node instance', async () => {
+    upstream = await startFakeUpstream();
+    const root = await import('../../src/index.js');
+    const guard = init({
+      serviceName: 'example-service',
+      endpoint: upstream.url,
+      shutdownSignals: false,
+    });
+    await root.traced('universal.span', async () => undefined);
+    root.logger.info('universal log');
+    await guard.flush();
+    expect(upstream.spans().map((span) => span['name'])).toContain('universal.span');
+    expect(upstream.logs().length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('endpoint path prefix is preserved', async () => {
+    upstream = await startFakeUpstream();
+    const guard = init({
+      serviceName: 'example-service',
+      endpoint: `${upstream.url}/otel/`,
+      shutdownSignals: false,
+    });
+    await guard.traced('prefix.span', async () => undefined);
+    await guard.flush();
+    expect(upstream.requests.map((request) => request.url)).toContain('/otel/v1/traces');
+  });
+
+  it('pre-registered global provider: init warns, spectro API still exports (D39)', async () => {
+    upstream = await startFakeUpstream();
+    const api = await import('@opentelemetry/api');
+    const sdkTrace = await import('@opentelemetry/sdk-trace');
+    const foreign = new sdkTrace.TracerProvider();
+    expect(api.trace.setGlobalTracerProvider(foreign)).toBe(true);
+    try {
+      const guard = init({
+        serviceName: 'example-service',
+        endpoint: upstream.url,
+        shutdownSignals: false,
+      });
+      expect(consoleCapture.stderr.join('')).toContain('already registered globally');
+      await guard.traced('spectro.own-provider', async () => undefined);
+      await guard.flush();
+      expect(upstream.spans().map((span) => span['name'])).toContain('spectro.own-provider');
+      await guard.shutdown();
+      // Spectro must not tear down the foreign provider (the API
+      // returns a proxy whose delegate is the foreign provider).
+      const proxy = api.trace.getTracerProvider() as unknown as {
+        getDelegate: () => unknown;
+      };
+      expect(proxy.getDelegate()).toBe(foreign);
+    } finally {
+      api.trace.disable();
+      await foreign.shutdown();
+    }
+  });
+});
