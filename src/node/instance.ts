@@ -1,16 +1,5 @@
-import {
-  logs,
-  metrics,
-  type Attributes as OtelAttributes,
-  SpanKind,
-  SpanStatusCode,
-  trace,
-} from '@opentelemetry/api';
-import type { ReadableSpan } from '@opentelemetry/sdk-trace';
-
 import { createWarnOnce, resetUnknownKeyWarnings, type WarnFn } from '../core/config.js';
 import { DiagnosticsStore } from '../core/diagnostics.js';
-import { extractErrorInfo } from '../core/fingerprint.js';
 import {
   buildConfigIdentity,
   clearInstanceRecord,
@@ -19,7 +8,7 @@ import {
   setActiveInstance,
   transitionInstanceState,
 } from '../core/lifecycle.js';
-import { type RedactionOptions, redactText } from '../core/redaction.js';
+import type { RedactionOptions } from '../core/redaction.js';
 import type {
   Attributes,
   Diagnostics,
@@ -28,9 +17,10 @@ import type {
   SpectroGuard,
   TracedOptions,
 } from '../types.js';
-import { type ComposedProviders, composeProviders, EXPORT_TIMEOUT_MILLIS } from './compose.js';
+import { type ComposedProviders, composeProviders } from './compose.js';
 import type { ResolvedNodeConfig } from './config.js';
-import { SPECTRO_VERSION } from './exporters.js';
+import { createEscapeHatch, emitSpanErrorLog, tracedWith } from './escape.js';
+import { collectMetricsDropping, flushAll, withTimeout } from './flush.js';
 import { setNodeInstanceInternals } from './internal.js';
 import { errorLogAttributes, NodeLogger } from './logger.js';
 import type { HttpServerRequestRecord } from './metrics.js';
@@ -45,33 +35,6 @@ import { registerGlobals, registerSignalHandlers } from './registration.js';
 
 const DEFAULT_SHUTDOWN_TIMEOUT_MILLIS = 5000;
 const DEFAULT_FLUSH_TIMEOUT_MILLIS = 10_000;
-
-const SPAN_KINDS: Record<NonNullable<TracedOptions['kind']>, SpanKind> = {
-  internal: SpanKind.INTERNAL,
-  client: SpanKind.CLIENT,
-  server: SpanKind.SERVER,
-  producer: SpanKind.PRODUCER,
-  consumer: SpanKind.CONSUMER,
-};
-
-function withTimeout(promise: Promise<void>, timeoutMs: number): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
-    const timer = setTimeout(() => {
-      resolve(false);
-    }, timeoutMs);
-    timer.unref();
-    void promise.then(
-      () => {
-        clearTimeout(timer);
-        resolve(true);
-      },
-      () => {
-        clearTimeout(timer);
-        resolve(true);
-      },
-    );
-  });
-}
 
 export class NodeInstance implements SpectroGuard {
   readonly #config: ResolvedNodeConfig;
@@ -109,13 +72,13 @@ export class NodeInstance implements SpectroGuard {
       diagnostics: this.#diagnostics,
       otelLogger: undefined,
       isEnabled: () => this.enabled,
-      isActive: () => this.#state === 'active',
+      isActive: () => this.#state !== 'shutdown',
       errorLogsAllowed: (sampled) => this.#errorLogsAllowed(sampled),
     });
     if (!config.sdkDisabled) {
       this.#composed = composeProviders(config, this.#diagnostics, this.#redaction, this.#warn, {
         isEnabled: () => this.enabled,
-        isActive: () => this.#state === 'active',
+        isActive: () => this.#state !== 'shutdown',
         errorLogsAllowed: (sampled) => this.#errorLogsAllowed(sampled),
         onErrorSpan: (span) => {
           this.#emitSpanErrorLog(span);
@@ -135,34 +98,12 @@ export class NodeInstance implements SpectroGuard {
   }
 
   get otel(): OtelEscapeHatch {
-    const sanitize = (name: string | undefined): string => {
-      const { diagnostics: _diagnostics, ...options } = this.#redaction;
-      return redactText(name ?? '@auricvex/spectro', options);
-    };
-    const composed = this.#composed;
-    return {
-      tracer: (name?: string) =>
-        composed === undefined
-          ? trace.getTracer(sanitize(name))
-          : composed.tracerProvider.getTracer(
-              sanitize(name),
-              name === undefined ? SPECTRO_VERSION : undefined,
-            ),
-      meter: (name?: string) =>
-        composed === undefined
-          ? metrics.getMeter(sanitize(name))
-          : composed.meterProvider.getMeter(
-              sanitize(name),
-              name === undefined ? SPECTRO_VERSION : undefined,
-            ),
-      logger: (name?: string) =>
-        composed === undefined
-          ? logs.getLogger(sanitize(name))
-          : composed.loggerProvider.getLogger(
-              sanitize(name),
-              name === undefined ? SPECTRO_VERSION : undefined,
-            ),
-    };
+    return createEscapeHatch(
+      this.#composed,
+      this.#redaction,
+      () => this.enabled,
+      this.#diagnostics,
+    );
   }
 
   #errorLogsAllowed(sampled: boolean): boolean {
@@ -185,11 +126,16 @@ export class NodeInstance implements SpectroGuard {
       this.#registeredGlobals = registerGlobals(this.#composed, this.#redaction, this.#warn);
       this.#composed.metrics.startRuntimeMetrics();
       if (config.shutdownSignals) {
-        this.#removeSignalHandlers = registerSignalHandlers((signal) => {
-          // Flush with a bound, then re-raise so the process exits
-          // with the correct status and other handlers still run.
+        this.#removeSignalHandlers = registerSignalHandlers((signal, shouldReraise) => {
+          // Flush with a bound, then re-raise only when no other
+          // listener remains (see registration.ts): with an
+          // application handler present, re-raising would invoke
+          // it a second time; without one, the re-raise makes the
+          // process terminate by the signal with correct status.
           void this.shutdown(DEFAULT_SHUTDOWN_TIMEOUT_MILLIS).finally(() => {
-            process.kill(process.pid, signal);
+            if (shouldReraise) {
+              process.kill(process.pid, signal);
+            }
           });
         });
       }
@@ -225,88 +171,46 @@ export class NodeInstance implements SpectroGuard {
         resetUnknownKeyWarnings();
       },
     });
-    const hasEndpoint = Object.keys(config.endpoints).length > 0;
-    if (!hasEndpoint && !config.sdkDisabled) {
+    const configuredSignals = Object.keys(config.endpoints);
+    if (configuredSignals.length === 0 && !config.sdkDisabled) {
       process.stderr.write(
         `spectro: no OTLP endpoint configured — telemetry is console-only and is NOT being exported (service: ${config.serviceName})\n`,
+      );
+    } else if (configuredSignals.length < 3 && !config.sdkDisabled) {
+      // Partial per-signal endpoints: name the signals with no
+      // endpoint at init; their discards are counted in
+      // diagnostics exportDropped, never silent.
+      const missing = (['traces', 'logs', 'metrics'] as const).filter(
+        (signal) => config.endpoints[signal] === undefined,
+      );
+      this.#warn(
+        `spectro: no OTLP endpoint configured for ${missing.join(', ')} — ` +
+          `${missing.join(', ')} telemetry will be discarded and counted in diagnostics ` +
+          `(service: ${config.serviceName})`,
       );
     }
   }
 
-  #emitSpanErrorLog(span: ReadableSpan): void {
-    const exception = span.events.find((event) => event.name === 'exception');
-    const exceptionAttributes = (exception?.attributes ?? {}) as Record<string, unknown>;
-    const attributes: Attributes = { 'spectro.span.name': span.name };
-    for (const key of ['exception.type', 'exception.message', 'exception.stacktrace'] as const) {
-      const value = exceptionAttributes[key];
-      if (typeof value === 'string') {
-        attributes[key] = value;
-      }
-    }
-    if (typeof attributes['exception.type'] === 'string') {
-      attributes['error.type'] = attributes['exception.type'];
-    }
-    const route = (span.attributes as Record<string, unknown>)['http.route'];
-    if (typeof route === 'string') {
-      attributes['http.route'] = route;
-    }
-    const message =
-      span.status.message ??
-      (typeof attributes['exception.message'] === 'string'
-        ? attributes['exception.message']
-        : `Span ${span.name} ended with error status`);
-    const spanContext = span.spanContext();
-    this.#logger.emitErrorLog(
-      message,
-      attributes,
-      { traceId: spanContext.traceId, spanId: spanContext.spanId },
-      (spanContext.traceFlags & 1) !== 0,
-    );
+  #emitSpanErrorLog(span: Parameters<typeof emitSpanErrorLog>[1]): void {
+    emitSpanErrorLog(this.#logger, span);
   }
 
   async traced<T>(name: string, fn: () => Promise<T> | T, options?: TracedOptions): Promise<T> {
     if (this.#state !== 'active' || this.#composed === undefined) {
       return fn();
     }
-    const tracer = this.#composed.tracerProvider.getTracer('@auricvex/spectro', SPECTRO_VERSION);
-    const kind = SPAN_KINDS[options?.kind ?? 'internal'];
-    return tracer.startActiveSpan(
-      name,
-      {
-        kind,
-        ...(options?.attributes === undefined
-          ? {}
-          : { attributes: options.attributes as OtelAttributes }),
-      },
-      async (span): Promise<T> => {
-        try {
-          const result = await fn();
-          span.end();
-          return result;
-        } catch (error) {
-          try {
-            const info = extractErrorInfo(error);
-            if (error instanceof Error) {
-              span.recordException(error);
-            } else {
-              span.recordException({ name: info.name, message: info.message });
-            }
-            span.setStatus({ code: SpanStatusCode.ERROR, message: info.message });
-          } catch {
-            // Recording must never replace the application error.
-          }
-          span.end();
-          throw error;
-        }
-      },
-    );
+    return tracedWith(this.#composed, name, fn, options);
   }
 
   captureException(error: unknown, attributes?: Attributes): void {
     try {
-      if (this.#state !== 'active') {
+      if (this.#state === 'shutdown') {
         return;
       }
+      // During shutting-down the error log still enters the queue
+      // (exported if the drain reaches it, counted as
+      // shutdownDropped if the queue is already closed) instead
+      // of vanishing uncounted.
       this.#diagnostics.increment('errorsCaptured');
       const { message, attributes: errorAttributes } = errorLogAttributes(
         error,
@@ -327,13 +231,28 @@ export class NodeInstance implements SpectroGuard {
       if (this.#enabled === enabled) {
         return;
       }
-      this.#enabled = enabled;
       if (!enabled) {
+        this.#enabled = false;
         // Queues are purged on disable, counted; nothing queued
         // while disabled is sent later (spec 6.9).
         const purged =
           (this.#composed?.spanQueue.purge() ?? 0) + (this.#composed?.logQueue.purge() ?? 0);
         this.#diagnostics.increment('consentDropped', purged);
+        // Collect-and-drop now so cumulative metrics recorded up
+        // to the disable become the excluded baseline and cannot
+        // surface after a later re-enable.
+        void collectMetricsDropping(this.#composed);
+      } else {
+        this.#enabled = true;
+        // If the disable transition collect has not landed yet,
+        // cancel its drop: its snapshot may already include
+        // recordings made after this re-enable, and baselining
+        // those would lose enabled data. The narrow trade-off is
+        // that pre-disable cumulative values then export normally
+        // instead of being purged. Recordings made while disabled
+        // through spectro/escape-hatch instruments were gated at
+        // record time and never entered the aggregation.
+        this.#composed?.metricExporter.clearDropNextCollect();
       }
     } catch {
       // Telemetry never crashes the app.
@@ -365,14 +284,19 @@ export class NodeInstance implements SpectroGuard {
   }
 
   flush(timeoutMs: number = DEFAULT_FLUSH_TIMEOUT_MILLIS): Promise<void> {
-    if (this.#state !== 'active') {
+    if (this.#state === 'shutdown') {
       return Promise.resolve();
+    }
+    if (this.#state === 'shutting-down') {
+      // Join the in-flight shutdown instead of resolving early
+      // while telemetry is still draining.
+      return this.#shutdownPromise ?? Promise.resolve();
     }
     if (this.#flushPromise !== undefined) {
       return this.#flushPromise;
     }
     const flushing = (async (): Promise<void> => {
-      await withTimeout(this.#flushAll(), Math.max(0, timeoutMs));
+      await withTimeout(flushAll(this.#composed), Math.max(0, timeoutMs));
     })();
     this.#flushPromise = flushing;
     void flushing.finally(() => {
@@ -381,27 +305,6 @@ export class NodeInstance implements SpectroGuard {
       }
     });
     return flushing;
-  }
-
-  async #flushAll(): Promise<void> {
-    await Promise.all([
-      this.#composed?.spanQueue.flush() ?? Promise.resolve(),
-      this.#composed?.logQueue.flush() ?? Promise.resolve(),
-      this.#flushMetrics(),
-    ]);
-  }
-
-  async #flushMetrics(): Promise<void> {
-    if (this.#composed === undefined || !this.enabled) {
-      return;
-    }
-    try {
-      await this.#composed.meterProvider.forceFlush({
-        timeoutMillis: EXPORT_TIMEOUT_MILLIS,
-      });
-    } catch {
-      // Export failures are counted by the exporter wrapper.
-    }
   }
 
   shutdown(timeoutMs: number = DEFAULT_SHUTDOWN_TIMEOUT_MILLIS): Promise<void> {
@@ -423,17 +326,21 @@ export class NodeInstance implements SpectroGuard {
     this.#composed?.metrics.stopRuntimeMetrics();
 
     // Flush all signals within one overall budget (spec 6.8).
-    const flushed = await withTimeout(this.#flushAll(), remaining());
-    if (!flushed && this.#composed !== undefined) {
-      const dropped =
-        this.#composed.spanQueue.depth +
-        this.#composed.spanQueue.inFlight +
-        this.#composed.logQueue.depth +
-        this.#composed.logQueue.inFlight;
-      this.#diagnostics.increment('shutdownDropped', dropped);
+    const flushed = await withTimeout(flushAll(this.#composed), remaining());
+    if (this.#composed !== undefined) {
+      // Count exactly once: records still queued at close are
+      // counted from the close purge (including any enqueued
+      // during the drain after a successful flush, and any that
+      // raced in between the timeout and the close); a batch
+      // still in flight at timeout is counted from inFlight.
+      // Records enqueued after close are counted by the
+      // processors when the closed queue refuses them.
+      const inFlightAtTimeout = flushed
+        ? 0
+        : this.#composed.spanQueue.inFlight + this.#composed.logQueue.inFlight;
+      const purgedAtClose = this.#composed.spanQueue.close() + this.#composed.logQueue.close();
+      this.#diagnostics.increment('shutdownDropped', purgedAtClose + inFlightAtTimeout);
     }
-    this.#composed?.spanQueue.close();
-    this.#composed?.logQueue.close();
 
     const composed = this.#composed;
     if (composed !== undefined) {

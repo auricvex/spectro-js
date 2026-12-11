@@ -1,3 +1,4 @@
+import type { ClientRequest, Agent as HttpAgent } from 'node:http';
 import { type ExportResult, ExportResultCode } from '@opentelemetry/core';
 import { type Resource, resourceFromAttributes } from '@opentelemetry/resources';
 import type { LogRecordExporter, ReadWriteLogRecord } from '@opentelemetry/sdk-logs';
@@ -58,6 +59,71 @@ export function buildResource(
   return resourceFromAttributes(simple as Record<string, string | number | boolean>);
 }
 
+/**
+ * Transport hook counting export attempts/failures per HTTP request
+ * (spec section 4.6: retries count separately). The stock OTLP
+ * exporter retries internally (429/502/503/504 and network errors)
+ * with no configuration to disable it and no per-attempt callback,
+ * so spectro counts at the transport it does control: a custom
+ * HTTP agent whose `addRequest` runs once per attempt, retries
+ * included. An attempt fails when the response status is above
+ * 299, or the request errors/closes without a success response
+ * (network failure, exporter timeout destroying the request).
+ * Exactly one failure is counted per failed attempt.
+ */
+export function createCountingAgentFactory(
+  diagnostics: DiagnosticsStore,
+): (protocol: string) => Promise<HttpAgent> {
+  return async (protocol: string): Promise<HttpAgent> => {
+    const mod = protocol === 'https:' ? await import('node:https') : await import('node:http');
+    // Preserve the exporter's default proxy-from-environment agent
+    // behaviour (Node >= 22.21 / 24.5) that a custom factory would
+    // otherwise replace.
+    const proxyEnv = {
+      HTTP_PROXY: process.env['HTTP_PROXY'],
+      HTTPS_PROXY: process.env['HTTPS_PROXY'],
+      NO_PROXY: process.env['NO_PROXY'],
+      http_proxy: process.env['http_proxy'],
+      https_proxy: process.env['https_proxy'],
+      no_proxy: process.env['no_proxy'],
+    };
+    // addRequest is the agent entry point Node calls per request;
+    // it is not in the public Agent type surface.
+    interface AgentWithAddRequest extends HttpAgent {
+      addRequest(request: ClientRequest, options: never): void;
+    }
+    const AgentBase = mod.Agent as unknown as new (
+      options?: ConstructorParameters<typeof HttpAgent>[0],
+    ) => AgentWithAddRequest;
+    class CountingAgent extends AgentBase {
+      override addRequest(request: ClientRequest, options: never): void {
+        diagnostics.increment('exportAttempts');
+        let settled = false;
+        const fail = (): void => {
+          if (!settled) {
+            settled = true;
+            diagnostics.increment('exportFailures');
+          }
+        };
+        request.once('response', (response) => {
+          if ((response.statusCode ?? 0) > 299) {
+            fail();
+          } else {
+            settled = true;
+          }
+        });
+        request.once('error', fail);
+        request.once('close', fail);
+        super.addRequest(request, options);
+      }
+    }
+    return new CountingAgent({
+      keepAlive: true,
+      proxyEnv,
+    } as ConstructorParameters<typeof HttpAgent>[0]);
+  };
+}
+
 type BatchExporter<T> = {
   export: (items: T[], callback: (result: ExportResult) => void) => void;
   shutdown: () => Promise<void>;
@@ -74,6 +140,7 @@ export function createBatchExport<T>(
   kind: 'spans' | 'logs',
   exporter: BatchExporter<T> | undefined,
   diagnostics: DiagnosticsStore,
+  countDiscards = false,
 ): (batch: T[]) => Promise<void> {
   return async (batch: T[]): Promise<void> => {
     try {
@@ -87,10 +154,19 @@ export function createBatchExport<T>(
       // A throwing test sink must not break export.
     }
     if (exporter === undefined) {
-      // Console-only: redacted, counted, discarded, zero network.
+      // No endpoint for this signal: redacted and discarded, zero
+      // network. In partial-endpoint mode (some signals have an
+      // endpoint, this one does not) discards are counted so the
+      // loss is never silent; in full console-only mode the init
+      // line already said nothing is exported.
+      if (countDiscards) {
+        diagnostics.increment('exportDropped', batch.length);
+      }
       return;
     }
-    diagnostics.increment('exportAttempts');
+    // Attempts/failures are counted per HTTP request by the
+    // counting agent (retries included); here only the final
+    // batch outcome counts dropped records.
     await new Promise<void>((resolve) => {
       let settled = false;
       const done = (result: ExportResult): void => {
@@ -99,7 +175,6 @@ export function createBatchExport<T>(
         }
         settled = true;
         if (result.code !== ExportResultCode.SUCCESS) {
-          diagnostics.increment('exportFailures');
           diagnostics.increment('exportDropped', batch.length);
           diagnostics.setLastExportError(result.error ?? new Error('export failed'));
         }

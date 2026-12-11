@@ -1,20 +1,16 @@
 import { monitorEventLoopDelay, PerformanceObserver } from 'node:perf_hooks';
 import type { Meter, Attributes as OtelAttributes } from '@opentelemetry/api';
-import { type ExportResult, ExportResultCode } from '@opentelemetry/core';
-import type { PushMetricExporter, ResourceMetrics } from '@opentelemetry/sdk-metrics';
 
 import { cleanMetricAttributes } from '../core/attributes.js';
 import type { DiagnosticsStore } from '../core/diagnostics.js';
 import type { RedactionOptions } from '../core/redaction.js';
-import { getCaptureSink } from './internal.js';
 
 /**
  * Metrics (spec section 6.4): HTTP RED instruments with cardinality
- * normalization, Node runtime metrics on unref'd timers, a view
+ * normalization, Node runtime metrics on unref'd timers, and a view
  * attributes processor that redacts every metric attribute set
- * (including escape-hatch instruments), and an exporter wrapper
- * that counts export attempts/failures and feeds the test capture
- * sink.
+ * (including escape-hatch instruments). The exporter wrapper lives
+ * in metric-exporter.ts.
  */
 
 export interface HttpServerRequestRecord {
@@ -91,6 +87,14 @@ export class NodeMetrics {
     const meter = options.meter;
     this.#duration = meter.createHistogram('http.server.request.duration', {
       unit: 's',
+      // Explicit boundaries in seconds (the instrument unit). The
+      // SDK default boundaries are millisecond-scale; without this
+      // every request lands in the first bucket.
+      advice: {
+        explicitBucketBoundaries: [
+          0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10,
+        ],
+      },
       description: 'Duration of HTTP server requests',
     });
     this.#activeRequests = meter.createUpDownCounter('http.server.active_requests', {
@@ -223,10 +227,16 @@ export class NodeMetrics {
       if (hasStatus) {
         attributes['http.response.status_code'] = status;
       }
-      if (record.errorType !== undefined) {
-        attributes['error.type'] = normalizeErrorType(record.errorType);
+      // error.type is present only on failure (spec section 6.4):
+      // a 5xx status, or an aborted/timeout completion (which can
+      // follow a success status already sent). A caller-supplied
+      // errorType on a non-failure status is not recorded.
+      const normalizedError =
+        record.errorType === undefined ? undefined : normalizeErrorType(record.errorType);
+      if (normalizedError === 'aborted' || normalizedError === 'timeout') {
+        attributes['error.type'] = normalizedError;
       } else if (hasStatus && status >= 500) {
-        attributes['error.type'] = '5xx';
+        attributes['error.type'] = normalizedError ?? '5xx';
       }
       this.#duration.record(record.durationSeconds, attributes);
     } catch {
@@ -280,79 +290,4 @@ export function createMetricAttributesProcessor(redaction: RedactionOptions): {
     process: (incoming: OtelAttributes): OtelAttributes =>
       cleanMetricAttributes(incoming as Record<string, unknown>, redaction) as OtelAttributes,
   };
-}
-
-function countDataPoints(metrics: ResourceMetrics): number {
-  let total = 0;
-  for (const scope of metrics.scopeMetrics) {
-    for (const metric of scope.metrics) {
-      total += metric.dataPoints.length;
-    }
-  }
-  return total;
-}
-
-/**
- * Wrap the OTLP metric exporter (or a discard exporter in
- * console-only mode): count attempts/failures/dropped data points,
- * sanitize lastExportError, drop while disabled, and copy batches
- * to the test capture sink when one is registered.
- */
-export class SpectroMetricExporter implements PushMetricExporter {
-  readonly #delegate: PushMetricExporter | undefined;
-  readonly #diagnostics: DiagnosticsStore;
-  readonly #isEnabled: () => boolean;
-
-  constructor(
-    delegate: PushMetricExporter | undefined,
-    diagnostics: DiagnosticsStore,
-    isEnabled: () => boolean,
-  ) {
-    this.#delegate = delegate;
-    this.#diagnostics = diagnostics;
-    this.#isEnabled = isEnabled;
-  }
-
-  export(metrics: ResourceMetrics, resultCallback: (result: ExportResult) => void): void {
-    const dataPoints = countDataPoints(metrics);
-    if (!this.#isEnabled()) {
-      this.#diagnostics.increment('consentDropped', dataPoints);
-      resultCallback({ code: ExportResultCode.SUCCESS });
-      return;
-    }
-    try {
-      getCaptureSink()?.onMetrics?.(metrics);
-    } catch {
-      // A throwing test sink must not break export.
-    }
-    if (this.#delegate === undefined) {
-      // Console-only: collected, redacted, discarded, no network.
-      resultCallback({ code: ExportResultCode.SUCCESS });
-      return;
-    }
-    this.#diagnostics.increment('exportAttempts');
-    try {
-      this.#delegate.export(metrics, (result) => {
-        if (result.code !== ExportResultCode.SUCCESS) {
-          this.#diagnostics.increment('exportFailures');
-          this.#diagnostics.increment('exportDropped', dataPoints);
-          this.#diagnostics.setLastExportError(result.error ?? new Error('export failed'));
-        }
-        resultCallback(result);
-      });
-    } catch (error) {
-      this.#diagnostics.increment('exportFailures');
-      this.#diagnostics.increment('exportDropped', dataPoints);
-      this.#diagnostics.setLastExportError(error);
-      resultCallback({ code: ExportResultCode.FAILED, error: error as Error });
-    }
-  }
-
-  async forceFlush(): Promise<void> {
-    await this.#delegate?.forceFlush();
-  }
-
-  async shutdown(): Promise<void> {
-    await this.#delegate?.shutdown();
-  }
 }

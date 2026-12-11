@@ -13,9 +13,15 @@ import type { WarnFn } from '../core/config.js';
 import type { DiagnosticsStore } from '../core/diagnostics.js';
 import type { RedactionOptions } from '../core/redaction.js';
 import type { ResolvedNodeConfig } from './config.js';
-import { buildResource, createBatchExport, SPECTRO_VERSION } from './exporters.js';
+import {
+  buildResource,
+  createBatchExport,
+  createCountingAgentFactory,
+  SPECTRO_VERSION,
+} from './exporters.js';
 import { NodeLogger } from './logger.js';
-import { createMetricAttributesProcessor, NodeMetrics, SpectroMetricExporter } from './metrics.js';
+import { SpectroMetricExporter } from './metric-exporter.js';
+import { createMetricAttributesProcessor, NodeMetrics } from './metrics.js';
 import { SpectroLogProcessor, SpectroSampler, SpectroSpanProcessor } from './processors.js';
 import { BoundedBatchQueue } from './queue.js';
 
@@ -39,6 +45,7 @@ export interface ComposedProviders {
   exporters: Array<{ shutdown: () => Promise<void> }>;
   logger: NodeLogger;
   metrics: NodeMetrics;
+  metricExporter: SpectroMetricExporter;
 }
 
 export interface ComposeHooks {
@@ -60,7 +67,14 @@ export function composeProviders(
     url: config.endpoints[signal] as string,
     headers: config.headers,
     timeoutMillis: EXPORT_TIMEOUT_MILLIS,
+    // Per-attempt counting transport hook (retries included).
+    httpAgentOptions: createCountingAgentFactory(diagnostics),
   });
+  // Partial-endpoint mode: some signals export, others discard.
+  // Discards are counted so the loss is never silent (the init
+  // warning naming the missing signals is in instance.ts).
+  const endpointCount = Object.keys(config.endpoints).length;
+  const partialEndpoints = endpointCount > 0 && endpointCount < 3;
 
   const spanExporter =
     config.endpoints.traces === undefined
@@ -74,13 +88,13 @@ export function composeProviders(
       : new OTLPMetricExporter(exporterConfig('metrics'));
 
   const spanQueue = new BoundedBatchQueue<ReadableSpan>({
-    exportBatch: createBatchExport('spans', spanExporter, diagnostics),
+    exportBatch: createBatchExport('spans', spanExporter, diagnostics, partialEndpoints),
     onDropQueueFull: () => {
       diagnostics.increment('spansDroppedQueueFull');
     },
   });
   const logQueue = new BoundedBatchQueue<ReadWriteLogRecord>({
-    exportBatch: createBatchExport('logs', logExporter, diagnostics),
+    exportBatch: createBatchExport('logs', logExporter, diagnostics, partialEndpoints),
     onDropQueueFull: () => {
       diagnostics.increment('logRecordsDroppedQueueFull');
     },
@@ -125,6 +139,12 @@ export function composeProviders(
     ],
     logRecordLimits: { attributeCountLimit: 128 },
   });
+  const metricExporterWrapper = new SpectroMetricExporter(
+    metricExporter,
+    diagnostics,
+    hooks.isEnabled,
+    partialEndpoints,
+  );
   const meterProvider = new MeterProvider({
     resource,
     sdkMetricsEnabled: false,
@@ -136,7 +156,7 @@ export function composeProviders(
     ],
     readers: [
       new PeriodicExportingMetricReader({
-        exporter: new SpectroMetricExporter(metricExporter, diagnostics, hooks.isEnabled),
+        exporter: metricExporterWrapper,
         exportIntervalMillis: 60_000,
         exportTimeoutMillis: EXPORT_TIMEOUT_MILLIS,
       }),
@@ -174,5 +194,6 @@ export function composeProviders(
     ),
     logger,
     metrics,
+    metricExporter: metricExporterWrapper,
   };
 }

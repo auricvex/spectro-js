@@ -76,13 +76,20 @@ describe('node/metrics-cardinality', () => {
       durationSeconds: 0.3,
       errorType: 'raw message with secret-token-value',
     });
+    recordHttpServerRequest({
+      method: 'GET',
+      route: '/ok',
+      statusCode: 200,
+      durationSeconds: 0.02,
+      errorType: 'TypeError',
+    });
     const done = httpServerRequestStarted('get');
     done();
     done();
     await guard.flush();
 
     const duration = metricByName(upstream, 'http.server.request.duration');
-    expect(duration.length).toBe(4);
+    expect(duration.length).toBe(5);
     const attributeSets = duration.map((point) => attributesToObject(point['attributes']));
     expect(attributeSets).toContainEqual(
       expect.objectContaining({
@@ -110,6 +117,22 @@ describe('node/metrics-cardinality', () => {
     for (const attributes of attributeSets) {
       expect(String(attributes['http.route'])).not.toMatch(/\/users\/[0-9]/);
     }
+
+    // error.type only on failure: a 200 with a caller errorType
+    // carries no error.type; aborted (above) still does.
+    const okAttributes = attributeSets.find((attributes) => attributes['http.route'] === '/ok');
+    expect(okAttributes).toBeDefined();
+    expect(Object.hasOwn(okAttributes ?? {}, 'error.type')).toBe(false);
+    // RED histogram boundaries are seconds-scale, not the SDK
+    // millisecond defaults.
+    const durationMetric = upstream
+      .metrics()
+      .find((entry) => entry['name'] === 'http.server.request.duration');
+    const histogram = durationMetric?.['histogram'] as Record<string, unknown>;
+    const points = histogram['dataPoints'] as Array<Record<string, unknown>>;
+    expect(points[0]?.['explicitBounds']).toEqual([
+      0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10,
+    ]);
 
     const active = metricByName(upstream, 'http.server.active_requests');
     expect(active.length).toBeGreaterThanOrEqual(1);
