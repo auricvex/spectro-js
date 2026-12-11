@@ -11,6 +11,7 @@
       "**",
       "!dist",
       "!node_modules",
+      "!coverage",
       "!.changeset/*.md",
       "!examples/**/*.svelte",
       "!examples/*/.svelte-kit",
@@ -65,7 +66,8 @@
         "noConsole": "error"
       },
       "complexity": {
-        "noBannedTypes": "error"
+        "noBannedTypes": "error",
+        "useLiteralKeys": "off"
       },
       "nursery": {
         "noFloatingPromises": "error"
@@ -82,7 +84,7 @@
   },
   "overrides": [
     {
-      "includes": ["src/core/config.ts", "src/core/console.ts"],
+      "includes": ["src/core/config.ts"],
       "linter": {
         "rules": {
           "suspicious": {

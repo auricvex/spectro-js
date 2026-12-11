@@ -7,6 +7,15 @@ packages:
 # Do not auto-install peers (notably the optional @sveltejs/kit peer).
 autoInstallPeers: false
 strictPeerDependencies: true
+# pnpm >= 11 blocks dependency build scripts unless allowlisted here
+# (allowBuilds map; the old onlyBuiltDependencies list is ignored).
+# Add an entry only with a comment saying why the build is needed.
+allowBuilds: {}
+# minimumReleaseAge is on by default in pnpm >= 11: freshly published
+# dependency versions are refused for a cooling-off period. That also
+# affects Dependabot security updates for very fresh fixes; either wait
+# out the window or add a commented minimumReleaseAgeExclude entry for
+# the specific version, and remove it once the window has passed.
 minimumReleaseAgeExclude:
   - "@rolldown/binding-android-arm-eabi@1.5.0"
   - "@rolldown/binding-android-arm64@1.5.0"
@@ -24,7 +33,6 @@ minimumReleaseAgeExclude:
   - "@rolldown/binding-wasm32-wasi@1.5.0"
   - "@rolldown/binding-win32-arm64-msvc@1.5.0"
   - "@rolldown/binding-win32-x64-msvc@1.5.0"
-  - "@types/node@24.19.5"
   - rolldown-plugin-dts@0.31.0
   - rolldown@1.5.0
   - tsdown@0.23.10

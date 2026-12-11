@@ -2,16 +2,6 @@
   "name": "@auricvex/spectro",
   "version": "0.0.0",
   "description": "spectro for JavaScript/TypeScript: simple observability collection for Node.js, the browser, and SvelteKit over OTLP",
-  "license": "MIT",
-  "author": "Ade M Ramdani <auricvex@gmail.com>",
-  "homepage": "https://github.com/auricvex/spectro-js#readme",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/auricvex/spectro-js.git"
-  },
-  "bugs": {
-    "url": "https://github.com/auricvex/spectro-js/issues"
-  },
   "keywords": [
     "opentelemetry",
     "observability",
@@ -21,21 +11,18 @@
     "otlp",
     "sveltekit"
   ],
+  "homepage": "https://github.com/auricvex/spectro-js#readme",
+  "bugs": {
+    "url": "https://github.com/auricvex/spectro-js/issues"
+  },
+  "license": "MIT",
+  "author": "Ade M Ramdani <auricvex@gmail.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/auricvex/spectro-js.git"
+  },
   "type": "module",
   "sideEffects": false,
-  "engines": {
-    "node": ">=22.15.0"
-  },
-  "packageManager": "pnpm@12.29.0",
-  "files": [
-    "dist",
-    "README.md",
-    "LICENSE"
-  ],
-  "publishConfig": {
-    "access": "public",
-    "provenance": true
-  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -64,23 +51,33 @@
     "./testing": {
       "types": "./dist/testing/index.d.ts",
       "default": "./dist/testing/index.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "build": "tsdown",
     "typecheck": "tsc --noEmit",
     "lint": "biome check --error-on-warnings .",
     "format": "biome format --write . && biome check --write --formatter-enabled=false --linter-enabled=false .",
     "format:check": "biome format .",
-    "check": "pnpm format:check && pnpm lint && pnpm typecheck",
+    "check": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm check:boundaries && pnpm check:exports && pnpm check:changelog",
+    "check:boundaries": "node scripts/check-boundaries.mjs",
+    "check:exports": "node scripts/check-exports.mjs",
+    "check:changelog": "node scripts/check-changelog.mjs",
     "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
     "publint": "publint",
     "attw": "attw --pack . --profile esm-only",
     "check:tarball": "node scripts/check-tarball.mjs",
     "check:licenses": "node scripts/check-licenses.mjs",
-    "package": "pnpm build && pnpm publint && pnpm attw && pnpm check:tarball && node scripts/check-browser-bundle.mjs",
-    "changeset": "changeset",
-    "check:bundle": "pnpm build && node scripts/check-browser-bundle.mjs",
+    "check:bundle": "node scripts/check-browser-bundle.mjs",
+    "smoke": "node scripts/smoke.mjs",
+    "package": "pnpm build && pnpm publint && pnpm attw && pnpm check:tarball && pnpm check:bundle && pnpm smoke",
     "test:e2e": "playwright test",
     "test:e2e:chromium": "playwright test --project=chromium",
     "typecheck:e2e": "tsc --noEmit -p e2e/tsconfig.json"
@@ -110,15 +107,23 @@
   "devDependencies": {
     "@arethetypeswrong/cli": "^0.18.5",
     "@biomejs/biome": "2.6.10",
-    "@changesets/cli": "^3.1.0",
     "@opentelemetry/api": "1.10.0",
     "@playwright/test": "1.66.0",
-    "@types/node": "^24.19.5",
+    "@types/node": "^26.6.11",
+    "@vitest/coverage-v8": "^5.1.2",
     "publint": "^0.3.25",
     "tsdown": "^0.23.10",
     "typescript": "^7.0.2",
     "unrun": "^0.3.1",
     "vite": "^8.4.2",
     "vitest": "^5.1.2"
+  },
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "packageManager": "pnpm@12.29.0",
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
   }
 }
