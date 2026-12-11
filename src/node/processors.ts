@@ -1,0 +1,306 @@
+import {
+  type Context,
+  type Link,
+  type Attributes as OtelAttributes,
+  type SpanKind,
+  SpanStatusCode,
+  TraceFlags,
+  trace,
+} from '@opentelemetry/api';
+import type { LogRecordProcessor, ReadWriteLogRecord } from '@opentelemetry/sdk-logs';
+import {
+  type ReadableSpan,
+  type Sampler,
+  SamplingDecision,
+  type SamplingResult,
+  type Span,
+  type SpanProcessor,
+} from '@opentelemetry/sdk-trace';
+
+import { cleanAttributes } from '../core/attributes.js';
+import type { DiagnosticsStore } from '../core/diagnostics.js';
+import { type RedactionOptions, redactText } from '../core/redaction.js';
+import { evaluateSampling, type SamplerMode } from '../core/sampling.js';
+import type { Attributes, SamplingRule } from '../types.js';
+import type { BoundedBatchQueue } from './queue.js';
+
+/**
+ * Sampler adapter and span/log processors (spec sections 6.1, 6.5,
+ * 6.6; D35/D36). Redaction runs in `onEnd`/`onEmit` by in-place
+ * mutation, fail-closed: if mutation throws, the record is dropped
+ * and counted, never forwarded. This intercepts every path —
+ * manual spans, framework-native spans, and escape-hatch telemetry —
+ * including attributes, events, links, and status set late.
+ */
+
+export interface SamplerAdapterOptions {
+  ratio: number;
+  forceKeep: readonly SamplingRule[];
+  mode: SamplerMode;
+  diagnostics: DiagnosticsStore;
+}
+
+/**
+ * Adapt core sampling decisions to the OTel Sampler interface.
+ * Wrap the result in `createAlwaysRecordSampler` (D36) so
+ * sampled-out spans are still recorded in memory (flags stay 0)
+ * and the processor can count them and emit error logs.
+ */
+export class SpectroSampler implements Sampler {
+  readonly #options: SamplerAdapterOptions;
+
+  constructor(options: SamplerAdapterOptions) {
+    this.#options = options;
+  }
+
+  shouldSample(
+    parentContext: Context,
+    traceId: string,
+    spanName: string,
+    _spanKind: SpanKind,
+    attributes: OtelAttributes,
+    _links: Link[],
+  ): SamplingResult {
+    const { diagnostics } = this.#options;
+    diagnostics.increment('spansStarted');
+    let decision: ReturnType<typeof evaluateSampling>;
+    try {
+      const parentSpan = trace.getSpan(parentContext);
+      const parentSpanContext = parentSpan?.spanContext();
+      const parent =
+        parentSpanContext !== undefined &&
+        /^[0-9a-f]{32}$/.test(parentSpanContext.traceId) &&
+        !/^0+$/.test(parentSpanContext.traceId)
+          ? {
+              sampled: (parentSpanContext.traceFlags & TraceFlags.SAMPLED) !== 0,
+              isRemote: parentSpanContext.isRemote === true,
+            }
+          : undefined;
+      decision = evaluateSampling({
+        spanName,
+        attributes: attributes as Record<string, unknown>,
+        ratio: this.#options.ratio,
+        forceKeep: this.#options.forceKeep,
+        mode: this.#options.mode,
+        traceId,
+        ...(parent === undefined ? {} : { parent }),
+      });
+    } catch {
+      // A sampler must never throw into application code; fail closed.
+      decision = { sampled: false, forceKept: false, reason: 'ratio-out' };
+    }
+    if (!decision.sampled) {
+      diagnostics.increment('spansSampledOut');
+    } else if (decision.forceKept) {
+      diagnostics.increment('spansForceKept');
+    }
+    return {
+      decision: decision.sampled
+        ? SamplingDecision.RECORD_AND_SAMPLED
+        : SamplingDecision.NOT_RECORD,
+    };
+  }
+
+  toString(): string {
+    return `SpectroSampler{mode=${this.#options.mode},ratio=${this.#options.ratio}}`;
+  }
+}
+
+export interface ProcessorSharedOptions {
+  diagnostics: DiagnosticsStore;
+  redaction: RedactionOptions;
+  /** Effective enabled state, checked per record. */
+  isEnabled: () => boolean;
+}
+
+export interface SpanProcessorOptions extends ProcessorSharedOptions {
+  queue: BoundedBatchQueue<ReadableSpan>;
+  /**
+   * Emit the error log for an error-status span (spec 6.5). Called
+   * after redaction, with redacted values, for sampled and
+   * sampled-out spans alike; precedence is enforced by the logger.
+   */
+  onErrorSpan: (span: ReadableSpan) => void;
+}
+
+interface MutableSpan {
+  name: string;
+  attributes: Record<string, unknown>;
+  events: Array<{ name: string; attributes?: Record<string, unknown> }>;
+  links: Array<{ attributes?: Record<string, unknown> }>;
+  status: { code: SpanStatusCode; message?: string };
+}
+
+export class SpectroSpanProcessor implements SpanProcessor {
+  readonly #options: SpanProcessorOptions;
+
+  constructor(options: SpanProcessorOptions) {
+    this.#options = options;
+  }
+
+  onStart(_span: Span, _parentContext: Context): void {
+    // Sampling already counted the span; nothing to do at start.
+  }
+
+  onEnd(span: ReadableSpan): void {
+    const { diagnostics } = this.#options;
+    try {
+      if (!this.#options.isEnabled()) {
+        // Enabled off: spans are sampled out at the processor so
+        // traced() and context propagation keep working (6.9).
+        diagnostics.increment('consentDropped');
+        if (span.status.code === SpanStatusCode.ERROR) {
+          this.#emitErrorLog(span);
+        }
+        return;
+      }
+      const sampled = (span.spanContext().traceFlags & TraceFlags.SAMPLED) !== 0;
+      if (!sampled) {
+        // Already counted in spansSampledOut by the sampler. An
+        // error completion still emits its error log (6.5).
+        if (span.status.code === SpanStatusCode.ERROR) {
+          this.#emitErrorLog(span);
+        }
+        return;
+      }
+      if (!this.#redactSpan(span)) {
+        return;
+      }
+      if (span.status.code === SpanStatusCode.ERROR) {
+        this.#emitErrorLog(span);
+      }
+      if (!this.#options.queue.enqueue(span)) {
+        if (this.#options.queue.closed) {
+          diagnostics.increment('shutdownDropped');
+        }
+        // Queue-full drops are counted by the queue callback.
+      }
+    } catch {
+      diagnostics.increment('redactionErrors');
+    }
+  }
+
+  #emitErrorLog(span: ReadableSpan): void {
+    try {
+      this.#options.onErrorSpan(span);
+    } catch {
+      // Error logging must never break span completion.
+    }
+  }
+
+  /**
+   * Redact in place: name, attributes, event names/attributes, link
+   * attributes, status message. Returns false (drop, counted) when
+   * mutation fails — fail-closed, never forward unredacted (D35).
+   */
+  #redactSpan(span: ReadableSpan): boolean {
+    const { diagnostics, redaction } = this.#options;
+    try {
+      const mutable = span as unknown as MutableSpan;
+      mutable.name = redactText(span.name, redaction);
+      mutable.attributes = cleanAttributes(
+        span.attributes as Record<string, unknown>,
+        redaction,
+      ) as Record<string, unknown>;
+      diagnostics.increment('attributesTruncated', span.droppedAttributesCount);
+      for (const event of mutable.events) {
+        event.name = redactText(event.name, redaction);
+        if (event.attributes !== undefined) {
+          event.attributes = cleanAttributes(event.attributes, redaction) as Record<
+            string,
+            unknown
+          >;
+        }
+      }
+      for (const link of mutable.links) {
+        if (link.attributes !== undefined) {
+          link.attributes = cleanAttributes(link.attributes, redaction) as Record<string, unknown>;
+        }
+      }
+      if (span.status.message !== undefined) {
+        mutable.status = {
+          code: span.status.code,
+          message: redactText(span.status.message, redaction),
+        };
+      }
+      diagnostics.increment('valuesTruncated', span.droppedEventsCount + span.droppedLinksCount);
+      return true;
+    } catch {
+      diagnostics.increment('redactionErrors');
+      return false;
+    }
+  }
+
+  forceFlush(): Promise<void> {
+    return this.#options.queue.flush();
+  }
+
+  shutdown(): Promise<void> {
+    this.#options.queue.close();
+    return this.#options.queue.flush();
+  }
+}
+
+export interface LogProcessorOptions extends ProcessorSharedOptions {
+  queue: BoundedBatchQueue<ReadWriteLogRecord>;
+}
+
+export class SpectroLogProcessor implements LogRecordProcessor {
+  readonly #options: LogProcessorOptions;
+
+  constructor(options: LogProcessorOptions) {
+    this.#options = options;
+  }
+
+  onEmit(record: ReadWriteLogRecord, _context?: Context): void {
+    const { diagnostics, redaction } = this.#options;
+    try {
+      if (!this.#options.isEnabled()) {
+        diagnostics.increment('consentDropped');
+        return;
+      }
+      // Redact via the public setters (D35): body, attributes, and
+      // event name. Attribute removal goes through setAttribute
+      // with undefined for keys the cleaning dropped.
+      const cleaned: Attributes = cleanAttributes(
+        record.attributes as Record<string, unknown>,
+        redaction,
+      );
+      for (const key of Object.keys(record.attributes)) {
+        if (!(key in cleaned)) {
+          record.setAttribute(key, undefined);
+        }
+      }
+      for (const [key, value] of Object.entries(cleaned)) {
+        record.setAttribute(key, value);
+      }
+      diagnostics.increment('attributesTruncated', record.droppedAttributesCount);
+      if (typeof record.body === 'string') {
+        record.setBody(redactText(record.body, redaction));
+      } else if (record.body !== undefined && record.body !== null) {
+        const cleanedBody = cleanAttributes({ body: record.body }, redaction);
+        record.setBody(cleanedBody['body'] ?? null);
+      }
+      if (record.eventName !== undefined) {
+        record.setEventName(redactText(record.eventName, redaction));
+      }
+      if (this.#options.queue.enqueue(record)) {
+        diagnostics.increment('logRecordsEmitted');
+      } else if (this.#options.queue.closed) {
+        diagnostics.increment('shutdownDropped');
+      }
+      // Queue-full drops are counted by the queue callback.
+    } catch {
+      diagnostics.increment('redactionErrors');
+    }
+  }
+
+  forceFlush(): Promise<void> {
+    return this.#options.queue.flush();
+  }
+
+  shutdown(): Promise<void> {
+    this.#options.queue.close();
+    return this.#options.queue.flush();
+  }
+}
