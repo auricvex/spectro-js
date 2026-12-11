@@ -25,27 +25,26 @@ OTEL_EXPORTER_OTLP_ENDPOINT=https://example.com/otel
 OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer%20<token>  # server env only
 ```
 
-> **Status: pre-release, Phase 2 (Node.js + browser + relay).**
-> spectro is not yet published to npm and must not be used in
-> production. The Node.js, browser, relay, and testing entries are
-> built in this repository; the SvelteKit integration follows in
-> Phase 3. Unbuilt entry points throw a clear not-yet-implemented
-> error — spectro never fakes telemetry collection. The table below
-> states exactly what exists.
+> **Status: pre-release, Phase 3 (Node.js + browser + relay +
+> SvelteKit).** spectro is not yet published to npm and must not be
+> used in production. The Node.js, browser, relay, SvelteKit, and
+> testing entries are built in this repository and exercised by the
+> test and e2e suites; the table below states exactly what exists.
+> spectro never fakes telemetry collection.
 
-| Entry point                                                            | Status                                                           |
-| ---------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| `@auricvex/spectro` (types, universal `traced()` / `logger`)           | Available; helpers are safe no-ops until a runtime `init()`      |
-| `@auricvex/spectro/node`                                               | Phase 1: `init()`, guard, logger, `traced()`, diagnostics        |
-| `@auricvex/spectro/testing`                                            | Phase 1: fake OTLP upstream, captured telemetry, reset for tests |
-| `@auricvex/spectro/browser`                                            | Phase 2: `init()`, navigation/vitals/errors/actions, fetch spans |
-| `@auricvex/spectro/relay`                                              | Phase 2: standalone same-origin relay handler                    |
-| `@auricvex/spectro/sveltekit` and `@auricvex/spectro/sveltekit/client` | Coming in Phase 3 — sketch below, not working yet                |
+| Entry point                                                            | Status                                                                |
+| ---------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `@auricvex/spectro` (types, universal `traced()` / `logger`)           | Available; helpers are safe no-ops until a runtime `init()`           |
+| `@auricvex/spectro/node`                                               | Phase 1: `init()`, guard, logger, `traced()`, diagnostics             |
+| `@auricvex/spectro/testing`                                            | Phase 1: fake OTLP upstream, captured telemetry, reset for tests      |
+| `@auricvex/spectro/browser`                                            | Phase 2: `init()`, navigation/vitals/errors/actions, fetch spans      |
+| `@auricvex/spectro/relay`                                              | Phase 2: standalone same-origin relay handler                         |
+| `@auricvex/spectro/sveltekit` and `@auricvex/spectro/sveltekit/client` | Phase 3: server `handle`/`handleError`, client `init()`/`handleError` |
 
 ## Design contract
 
 - **One call per runtime.** Server: one `init()`. Browser: one
-  `init()`. SvelteKit: three small files, nothing else (Phase 3).
+  `init()`. SvelteKit: three small files, nothing else.
 - **One required field.** `serviceName` — from config, or from
   `OTEL_SERVICE_NAME` on the server. Everything else has a safe
   default or comes from standard `OTEL_*` environment variables.
@@ -171,6 +170,33 @@ are no `SPECTRO_*` environment variables.
 | `enabled`            | `true`               | `OTEL_SDK_DISABLED=true` is the stronger switch                                     |
 | `resourceAttributes` | `{}`                 | `OTEL_RESOURCE_ATTRIBUTES` (allowlist-filtered)                                     |
 
+#### SvelteKit server options
+
+SvelteKit server options have exactly one configuration path:
+`init({ sveltekit: { ... } })` in `instrumentation.server.ts`.
+There is no separate handle factory — two ways to configure the
+same thing is how options silently diverge.
+
+| Option                          | Default        | Notes                                                                                          |
+| ------------------------------- | -------------- | ---------------------------------------------------------------------------------------------- |
+| `sveltekit.relayPath`           | `'/__spectro'` | Relay interception prefix; must match the browser client's `relayPath` (base-path rules below) |
+| `sveltekit.basePath`            | unset          | SvelteKit `paths.base`, e.g. `'/base'`; stripped before relay matching                         |
+| `sveltekit.relayAuth`           | unset          | Relay auth callback; unset + anonymous unset means fail-closed                                 |
+| `sveltekit.allowAnonymousRelay` | `false`        | Explicit public-site opt-in; if `relayAuth` is also set, auth wins                             |
+| `sveltekit.nativeTracing`       | `true`         | SvelteKit native tracing assumed on; `false` selects fallback spans                            |
+| `sveltekit.relayLimits`         | documented     | Relay limit overrides; defaults in the table below                                             |
+
+| `sveltekit.relayLimits` field | Default            |
+| ----------------------------- | ------------------ |
+| `maxWireBytes`                | `262144` (256 KiB) |
+| `maxDecompressedBytes`        | `1048576` (1 MiB)  |
+| `maxRecordsPerRequest`        | `1000`             |
+| `preAuthPerIpPerMinute`       | `120`              |
+| `perSubjectPerMinute`         | `60`               |
+| `perIpPerMinute`              | `300` (post-auth)  |
+| `authTimeoutMs`               | `2000`             |
+| `upstreamTimeoutMs`           | `10000`            |
+
 Endpoint rules: the endpoint is a base URL — signal paths append
 after any path prefix (`https://example.com/otel` →
 `https://example.com/otel/v1/traces`). Embedded credentials, query
@@ -272,11 +298,31 @@ await resetSpectroForTests(); // shutdown + clear registry + clear captures
 await upstream.close();
 ```
 
-## SvelteKit (coming in Phase 3 — not working yet)
+## SvelteKit
 
-The finished integration will be three files, explicit wiring, no
-Vite plugin. This sketch is the design target; the `/sveltekit`
-entry points currently throw not-yet-implemented errors.
+SvelteKit is a first-class target, not an adapter bolted onto the
+generic entries: three small files, explicit wiring, no Vite
+plugin. SvelteKit already emits first-party spans for `handle`,
+`load`, form actions, and remote functions, so spectro never
+duplicates them — it owns the providers those spans flow through,
+adds RED metrics (request duration and status, keyed by route
+pattern, never concrete path) and error handling around them,
+serves the same-origin relay for browser telemetry, and joins
+browser and server telemetry into one trace story. With
+`sveltekit.nativeTracing: false` (native tracing off in app
+config), spectro instead creates one server span per request,
+honouring the incoming `traceparent`.
+
+`@sveltejs/kit` is an optional peer dependency with range
+`^2.70.0 || ^3.0.0`, verified against SvelteKit 3.5.2 and
+2.70.4, both with `adapter-node` (6.0.7 and 5.5.8 respectively).
+Unsupported versions fail at install through the peer range
+rather than misbehaving at runtime. `adapter-static` has no
+server, so there is nothing for the `/sveltekit` server entry to
+do: use the browser entry with a generic endpoint, or a relay
+hosted elsewhere, and leave the server entry unused.
+
+### The three files
 
 ```ts
 // src/instrumentation.server.ts
@@ -286,8 +332,8 @@ init({
   serviceName: 'example-service',
   // endpoint + credentials come from OTEL_EXPORTER_OTLP_* env vars.
   sveltekit: {
-    // Relay auth: validate the app session. Omit with
-    // allowAnonymousRelay unset and the relay is fail-closed.
+    // Relay auth: validate the app session. Omit +
+    // allowAnonymousRelay unset => relay fail-closed.
     relayAuth: async (request) => {
       const session = await getSession(request); // app code
       return session ? { subjectId: session.userId } : false;
@@ -296,11 +342,34 @@ init({
 });
 ```
 
+`getSession` is application code: validate the session properly
+(signature, expiry, revocation) and return `false` to reject, or
+`{ subjectId }` with an opaque user ID to accept. spectro never
+derives identity from cookies itself. The relay is fail-closed
+by default: with neither `relayAuth` nor an explicit
+`allowAnonymousRelay: true`, every relay request is rejected.
+Anonymous mode is the deliberate public-site opt-in; if both are
+set, auth wins and anonymous is ignored, so set exactly one.
+
 ```ts
 // src/hooks.server.ts
 import { handle, handleError } from '@auricvex/spectro/sveltekit';
 
 export { handle, handleError };
+```
+
+Composing with application hooks uses SvelteKit's `sequence`,
+spectro first so relay interception and RED timing wrap the whole
+application chain:
+
+```ts
+// src/hooks.server.ts, with application hooks
+import { sequence } from '@sveltejs/kit/hooks';
+import { handle as spectroHandle, handleError } from '@auricvex/spectro/sveltekit';
+
+// appHandle is the application's own handle hook.
+export const handle = sequence(spectroHandle, appHandle);
+export { handleError };
 ```
 
 ```ts
@@ -311,14 +380,250 @@ init({ serviceName: 'example-service' }); // relay defaults to /__spectro
 export { handleError };
 ```
 
-SvelteKit's native tracing must also be enabled in app config:
-SvelteKit 3, in `vite.config.js`,
-`sveltekit({ adapter: adapter(), tracing: { server: true } })`;
-SvelteKit 2, in `svelte.config.js`,
-`kit.experimental.{tracing,instrumentation}.server = true`.
-spectro owns the providers SvelteKit's native spans flow through and
-adds RED metrics and error handling around them; it never duplicates
-the native spans.
+The client `init()` takes the browser options from the Browser
+section below — including the consent gate (`enabled`, then
+`setEnabled()` at runtime) — with the relay defaulting to
+`/__spectro` on the same origin. That is the complete
+integration. If `instrumentation.server.ts` is missing, the
+server `handle` passes application requests through
+uninstrumented and answers relay paths with `503`, with a warning
+naming the missing file — never a crash.
+
+Runnable versions of exactly this wiring are in
+[`examples/sveltekit`](examples/sveltekit) (SvelteKit 3) and
+[`examples/sveltekit-kit2`](examples/sveltekit-kit2) (the same
+application source on SvelteKit 2.70.4). The examples add
+e2e-only environment variants (anonymous relay, base path,
+native-tracing-off, custom relay path), a consent-cookie demo on
+the client, and a demo-only `relayAuth` with a fixed, clearly
+fake session token so the e2e suite can exercise it. **Never
+deploy or copy that demo auth** — a real application validates
+its own session in `relayAuth`, as above.
+
+### Native tracing configuration
+
+Native tracing must also be enabled in application config, and
+the syntax differs per major. SvelteKit 3 has no
+`svelte.config.js`; the adapter and tracing live in
+`vite.config.ts`, and `instrumentation.server.ts` is
+auto-detected:
+
+```ts
+// vite.config.ts (SvelteKit 3)
+import adapter from '@sveltejs/adapter-node';
+import { sveltekit } from '@sveltejs/kit/vite';
+import { defineConfig } from 'vite';
+
+export default defineConfig({
+  plugins: [
+    sveltekit({
+      adapter: adapter(),
+      tracing: { server: true },
+    }),
+  ],
+});
+```
+
+SvelteKit 2 keeps the adapter in `svelte.config.js`, where
+native tracing and `instrumentation.server.ts` are experimental
+flags:
+
+```js
+// svelte.config.js (SvelteKit 2)
+import adapter from '@sveltejs/adapter-node';
+
+/** @type {import('@sveltejs/kit').Config} */
+const config = {
+  kit: {
+    adapter: adapter(),
+    experimental: {
+      tracing: { server: true },
+      instrumentation: { server: true },
+    },
+  },
+};
+
+export default config;
+```
+
+Keep the app config and `sveltekit.nativeTracing` in agreement:
+spectro warns when it expects native spans that never arrive, or
+when native spans arrive while it is creating fallback spans.
+
+### Relay path, base path, and hook ordering
+
+The server `handle` intercepts exactly
+`{relayPath}/v1/traces` and `{relayPath}/v1/logs` (default
+`/__spectro/v1/traces` and `/__spectro/v1/logs`; no
+trailing-slash variants) and delegates to the relay. That prefix
+is reserved: interception wins over application routes, so an app
+route that would match `{relayPath}/...` is unreachable. Choose a
+`relayPath` that does not collide with application routes, and
+set the same value on the server (`sveltekit.relayPath`) and the
+browser client (`relayPath`).
+
+Because spectro runs first in `sequence`, relay requests bypass
+application hooks entirely — auth hooks, i18n, and the rest never
+see telemetry traffic. That is deliberate (telemetry must not
+depend on application hook health), and it means
+`sveltekit.relayAuth` is the one and only auth point for relay
+traffic: it receives the raw request, and the application's
+session hook has not run before it. Relay requests produce no
+RED metrics and no application trace spans; they are counted in
+relay diagnostics.
+
+Under a base path (`paths.base`, e.g. `'/base'`), the request
+pathname includes the base, so both sides need wiring: the
+server strips the base before relay matching, and the browser
+client's `relayPath` includes it:
+
+```ts
+// src/instrumentation.server.ts (base path '/base')
+import { init } from '@auricvex/spectro/node';
+
+init({
+  serviceName: 'example-service',
+  sveltekit: {
+    basePath: '/base',
+    relayAuth: async (request) => {
+      const session = await getSession(request); // app code
+      return session ? { subjectId: session.userId } : false;
+    },
+  },
+});
+```
+
+```ts
+// src/hooks.client.ts (base path '/base')
+import { init, handleError } from '@auricvex/spectro/sveltekit/client';
+
+init({ serviceName: 'example-service', relayPath: '/base/__spectro' });
+export { handleError };
+```
+
+With a custom relay path under a base, the same rule applies:
+server `relayPath: '/telemetry'` with `basePath: '/base'`, client
+`relayPath: '/base/telemetry'`. Without `basePath` configured
+under a base deployment, relay interception misses; spectro
+warns once, naming the suggested `basePath`, when a relay
+request arrives under an unexpected prefix.
+
+### Errors and `errorId`
+
+Both `handleError` exports record the failure and return the
+same generic shape — internal messages, stack traces, and
+database details never reach the client through spectro:
+
+```ts
+{ message: 'Internal Error', errorId: '<trace-id>' }
+```
+
+The `errorId` is the trace ID (or a generated correlation ID
+when no trace is available), present in the error log record, so
+a user can quote it and support can find the exact failure.
+Declare it on `App.Error` so the error page can show it:
+
+```ts
+// src/app.d.ts
+declare global {
+  namespace App {
+    interface Error {
+      message: string;
+      errorId?: string;
+    }
+  }
+}
+
+export {};
+```
+
+Expected errors (SvelteKit `error()` with a 4xx status) are
+recorded at `warn` level without stack noise; unexpected errors
+at `error` level with a fingerprint. One throw is one error log,
+deduped across `handle`, `handleError`, and the browser's global
+handlers. Application errors are always rethrown unchanged —
+spectro never converts them into its own responses.
+
+On HTML responses the server injects the sampled root span
+context as a `<meta name="spectro-traceparent">` element; the
+browser client reads and removes it at init and links the
+initial navigation event to the server trace (a link, not a
+parent — the server span ends before the client finishes
+loading). Same-origin fetch calls then create client spans whose
+`traceparent` makes the resulting server spans true children.
+
+### Prerendering
+
+Build-time prerendering is not a user request, and spectro
+treats it that way: no relay interception, no RED metrics, and
+no traceparent meta baked into the static HTML — a build-time
+trace ID in prerendered markup would link every visitor to a
+build trace. Native spans created while prerendering are dropped
+rather than exported. The browser client still initialises
+normally for real visitors; the initial navigation simply has no
+linked server trace.
+
+### Optional navigation helper and universal `traced()`
+
+Browser navigation detection works with no extra wiring, using
+normalized paths. For exact SvelteKit route patterns, wire the
+optional helper once in the root layout, passing the
+application's own navigation functions in (library code never
+imports `$app/navigation` itself):
+
+```svelte
+<script>
+  import { beforeNavigate, afterNavigate } from '$app/navigation';
+  import { spectroNavigation } from '@auricvex/spectro/sveltekit/client';
+
+  spectroNavigation(beforeNavigate, afterNavigate);
+</script>
+```
+
+When wired, navigation events and fetch-span route attributes
+use `to.route.id` patterns; when not, normalized paths are used.
+Neither mode is required for correctness.
+
+Universal `load` functions use `traced()` and `logger` from the
+root entry, which dispatch to whichever instance is active — a
+real span during SSR and a real span on client navigation, from
+one import:
+
+```ts
+// src/routes/universal/+page.ts (universal load)
+import { logger, traced } from '@auricvex/spectro';
+import type { PageLoad } from './$types';
+
+export const load: PageLoad = async () => {
+  return traced('example.universal_load', async () => {
+    logger.info('universal load ran', { 'example.load': 'universal' });
+    return { message: 'universal load complete' };
+  });
+};
+```
+
+### Verified behaviour and honest limits
+
+The e2e suite drives the example application in Chromium,
+Firefox, and WebKit, and the matrix is green on all three.
+Browser behaviour (full path, consent, redaction, errors, base
+path, page-hide and tab-close flush, back-forward navigation)
+runs on every browser; server-only assertions (native spans, RED
+metrics, relay auth, the SvelteKit 2 smoke) run once on Chromium
+and skip with a stated reason on Firefox and WebKit, so those
+server claims are not per-browser claims. Final flush on real
+tab close is tested in Chromium, Firefox, and WebKit (the
+page-hide test dispatches that event synthetically; the real
+tab-close test covers genuine teardown).
+
+The honest limit: a back/forward-cache (`pageshow.persisted`)
+restore is **not proven** in headless browsers. The e2e test
+proves the back-forward navigation event is emitted and records
+`persisted`, but headless browsers may not restore from bfcache,
+so spectro does not claim bfcache coverage. The demo auth in the
+examples is likewise not a pattern to copy: it exists only so
+the e2e suite can exercise `relayAuth`, and must never be
+deployed.
 
 ## Browser
 
