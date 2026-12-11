@@ -1,0 +1,19 @@
+{
+  "dependencies": {
+    "@auricvex/spectro": "workspace:*",
+    "@opentelemetry/api": "1.10.0"
+  },
+  "description": "Example service using @auricvex/spectro/node (development and CI only, never published)",
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "name": "@auricvex/spectro-example-node",
+  "private": true,
+  "scripts": {
+    "check": "node --check src/main.js && node --check src/fake-upstream.js",
+    "fake-upstream": "pnpm -w build && node src/fake-upstream.js",
+    "start": "pnpm -w build && node src/main.js"
+  },
+  "type": "module",
+  "version": "0.0.0"
+}

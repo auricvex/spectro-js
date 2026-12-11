@@ -1,0 +1,56 @@
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+
+const exampleDir = new URL('../../examples/node/', import.meta.url);
+
+function readExample(path: string): string {
+  return readFileSync(new URL(path, exampleDir), 'utf8');
+}
+
+describe('testing/examples-node', () => {
+  it('example sources are syntactically valid JavaScript', () => {
+    for (const file of ['src/main.js', 'src/fake-upstream.js']) {
+      const path = new URL(file, exampleDir).pathname;
+      // Throws with the syntax error if node --check fails.
+      execFileSync(process.execPath, ['--check', path], { encoding: 'utf8' });
+    }
+  });
+
+  it('example is a private workspace package that builds the library first', () => {
+    const manifest = JSON.parse(readExample('package.json')) as {
+      name: string;
+      private: boolean;
+      scripts: Record<string, string>;
+      dependencies: Record<string, string>;
+    };
+    expect(manifest.name).toBe('@auricvex/spectro-example-node');
+    expect(manifest.private).toBe(true);
+    expect(manifest.dependencies['@auricvex/spectro']).toBe('workspace:*');
+    expect(manifest.scripts['start']).toContain('pnpm -w build');
+    expect(manifest.scripts['start']).toContain('node src/main.js');
+  });
+
+  it('example uses the Phase 1 Node API and the fake upstream', () => {
+    const main = readExample('src/main.js');
+    expect(main).toContain("from '@auricvex/spectro/node'");
+    expect(main).toContain('init({');
+    expect(main).toContain("serviceName: 'example-service'");
+    expect(main).toContain('traced(');
+    expect(main).toContain('logger.info(');
+    expect(main).toContain('captureException(');
+    expect(main).toContain('guard.flush()');
+    expect(main).toContain('guard?.shutdown()');
+    expect(main).toContain('OTEL_EXPORTER_OTLP_ENDPOINT');
+    expect(main).toContain('@auricvex/spectro/testing');
+  });
+
+  // The Node init() implementation lands in a parallel Phase 1 batch;
+  // in this branch it still throws not-yet-implemented, so the example
+  // cannot run end to end here. The coordinator must enable this
+  // smoke test after the Node batch merges: run
+  // `pnpm --filter @auricvex/spectro-example-node start` and assert
+  // exit code 0, received counts >= 1 span / >= 1 log, and the
+  // redaction line in stdout.
+  it.todo('example smoke against fake upstream (enable after Node init merges)');
+});
