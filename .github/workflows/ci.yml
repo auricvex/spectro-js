@@ -1,0 +1,129 @@
+name: CI
+
+# Consolidated from the former check/test/package workflows, following
+# the typescript-library-template layout. Always run: paths-ignore
+# cannot express "markdown except CHANGELOG.md", and the changelog
+# gate lives in the check job, so a changelog-only PR must still run CI.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  check:
+    # Deviation from the template (single Node 24 leg): spectro keeps
+    # format/lint/typecheck on the 22.15.0 engines floor as well as
+    # current LTS, as the former check workflow did. The floor is
+    # pinned exactly; the template's >=22.12.0 floor is weaker and is
+    # not adopted.
+    name: Format, lint, typecheck, gates (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["22.15.0", "24.24.0"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Check
+        run: pnpm check
+      # Deviation: the production-dependency licence check ran in the
+      # former audit workflow on every push/PR. It stays per-push here
+      # (current-LTS leg only) instead of dropping to the weekly audit.
+      - name: Licence check (production dependencies)
+        if: matrix.node == '24.24.0'
+        run: pnpm check:licenses
+
+  test:
+    name: Test (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # Oldest supported line (engines floor is >=22.15.0, pinned
+        # exactly) and current LTS.
+        node: ["22.15.0", "24.24.0"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          node-version: ${{ matrix.node }}
+      # Deviation from the template's test:coverage: spectro has no
+      # coverage provider or thresholds configured, so the gate is the
+      # plain test suite until a coverage gate is deliberately added.
+      - name: Test
+        run: pnpm test
+
+  package:
+    # Deviation from the template name: there is no separate smoke
+    # script; the clean-consumer job below is the smoke test. The
+    # browser bundle gate (50 KB gzip, no Node builtins) is part of
+    # `pnpm package`, as it was in the former package workflow.
+    name: Build, publint, attw, tarball, bundle gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          node-version: "24.24.0"
+      # tsdown requires Node ^22.18.0 || ^24.11.0, so the build runs on
+      # current LTS. The 22.15.0 floor is verified by the consumer job
+      # below installing the built tarball.
+      - name: Package gate
+        run: pnpm package
+      - name: Pack tarball for the clean-consumer job
+        run: npm pack
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-tarball
+          path: "*.tgz"
+          if-no-files-found: error
+
+  consumer:
+    # Deviation from the template: the floor verified here is
+    # spectro's 22.15.0, not the template's 22.12.0.
+    name: Clean consumer (Node 22.15.0 floor)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: package
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: package-tarball
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22.15.0"
+      - name: Install tarball into a clean project and import every entry
+        run: |
+          mkdir consumer && cd consumer
+          npm init -y > /dev/null
+          npm pkg set type=module
+          npm install --no-audit --no-fund --ignore-scripts ../*.tgz @opentelemetry/api@1.10.0
+          node --input-type=module <<'EOF'
+          import { logger, traced } from '@auricvex/spectro';
+          import { diagnostics } from '@auricvex/spectro/node';
+          import '@auricvex/spectro/browser';
+          import '@auricvex/spectro/sveltekit';
+          import '@auricvex/spectro/sveltekit/client';
+          import '@auricvex/spectro/relay';
+          import { resetSpectroForTests } from '@auricvex/spectro/testing';
+
+          logger.info('consumer smoke');
+          const value = await traced('consumer.operation', async () => 42);
+          if (value !== 42) throw new Error('traced returned wrong value');
+          if (diagnostics().spansStarted !== 0) throw new Error('diagnostics not zero');
+          await resetSpectroForTests();
+          console.log('clean consumer OK on', process.version);
+          EOF

@@ -22,9 +22,21 @@ personal data in a report. A minimal reproduction with example values
 
 ## Supported versions
 
-spectro is pre-release (no version has been published to npm yet).
-Security fixes land on `main` until the first release; after that,
-the latest published release line is supported.
+spectro is pre-release (no version has been published to npm yet,
+and Phase 4, docs and release, is not done). Security fixes land on
+`main` until the first release; after that, the latest published
+release line is supported.
+
+## Releases
+
+Releases are cut from `CHANGELOG.md` by pushing a `vX.Y.Z` tag; the
+release workflow publishes via npm Trusted Publishing (OIDC, with
+provenance) and creates the GitHub Release from the changelog
+section. There is no long-lived npm token. The one exception is the
+first-ever publish, a one-time maintainer-manual bootstrap dispatch
+using a short-lived token held only in a temporary repository
+secret, deleted and revoked immediately after the Trusted Publisher
+is configured (see CONTRIBUTING.md, "Releases").
 
 ## Scope notes
 

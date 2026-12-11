@@ -1,35 +1,36 @@
 name: Audit
 
+# Weekly schedule following the template, replacing the former
+# per-push/PR audit workflow. The licence check that used to run here
+# moved to the CI check job so it still gates every push.
 on:
-  push:
-    branches: [main]
-  pull_request:
+  schedule:
+    # Weekly, Monday 03:17 UTC.
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: audit-${ github.ref }
+  group: audit-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   audit:
-    name: Dependency audit and licence check (Node 24.24.0)
+    name: Dependency audit
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        node: ["24.24.0"]
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - name: Enable Corepack (pnpm from packageManager field)
-        run: corepack enable
-      - uses: actions/setup-node@v7
+      - uses: ./.github/actions/setup
         with:
-          node-version: ${{ matrix.node }}
-          cache: pnpm
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+          node-version: "24.24.0"
+      # Deviation from the template's --audit-level=high: spectro
+      # keeps its stricter moderate threshold. Ignores live in
+      # pnpm-workspace.yaml auditConfig.ignoreGhsas, each commented
+      # with the advisory and the condition for removing it; that
+      # includes the example-only SvelteKit 2 fixture advisories,
+      # which stay ignored until the Kit 2 example is dropped.
       - name: pnpm audit
         run: pnpm audit --audit-level=moderate
-      - name: Licence check (production dependencies)
-        run: pnpm check:licenses

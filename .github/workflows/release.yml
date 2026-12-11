@@ -1,0 +1,151 @@
+name: Release
+
+# Tag push publishes. Manual dispatch is a dry-run rehearsal only and
+# never publishes; to release, push a vX.Y.Z tag (see
+# CONTRIBUTING.md "Releases", including the one-time npm bootstrap).
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run only (dispatch never publishes; release by pushing a tag)"
+        type: boolean
+        default: true
+
+# contents: write for the GitHub Release, id-token: write for npm
+# Trusted Publishing (OIDC). No NPM_TOKEN anywhere.
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Verify, release, publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          # Trusted Publishing requires Node >= 22.14 and npm >= 11.5.1
+          # on a GitHub-hosted runner. Both are pinned exactly.
+          node-version: "24.24.0"
+      - name: Pin npm for Trusted Publishing
+        run: |
+          npm install -g npm@12.2.3
+          node --version
+          npm --version
+
+      - name: Resolve version and mode
+        id: meta
+        env:
+          DRY_RUN_INPUT: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          NAME="$(node -p "require('./package.json').name")"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            DRY_RUN=false
+          else
+            if [ "$DRY_RUN_INPUT" != "true" ]; then
+              echo "::error::Manual dispatch is dry-run only. To publish, push a vX.Y.Z tag."
+              exit 1
+            fi
+            VERSION="$PKG_VERSION"
+            DRY_RUN=true
+          fi
+          if [ "$VERSION" != "$PKG_VERSION" ]; then
+            echo "::error::Tag version $VERSION != package.json version $PKG_VERSION"
+            exit 1
+          fi
+          # The template itself must never publish.
+          if [ "$DRY_RUN" != "true" ]; then
+            case "$GITHUB_REPOSITORY" in
+              *-template)
+                echo "::error::Refusing to publish from a *-template repository."
+                exit 1
+                ;;
+            esac
+          fi
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
+          echo "Releasing $NAME@$VERSION (dry_run=$DRY_RUN)"
+
+      - name: Extract changelog section
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          DRY_RUN: ${{ steps.meta.outputs.dry_run }}
+        run: |
+          set -euo pipefail
+          # A dry run before the first release (version 0.0.0)
+          # rehearses with the [Unreleased] section; real releases
+          # require their own dated, non-empty section.
+          if [ "$DRY_RUN" = "true" ] && [ "$VERSION" = "0.0.0" ]; then
+            node scripts/extract-changelog.mjs Unreleased > release-notes.md
+          else
+            node scripts/extract-changelog.mjs "$VERSION" > release-notes.md
+          fi
+          cat release-notes.md
+
+      - name: Full gate
+        run: |
+          pnpm check
+          pnpm test
+          pnpm package
+
+      - name: Check whether this version is already on npm
+        id: npm-state
+        env:
+          NAME: ${{ steps.meta.outputs.name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          if npm view "$NAME@$VERSION" version > /dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "$NAME@$VERSION already exists on npm; publish step will be skipped."
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            echo "$NAME@$VERSION not on npm yet."
+          fi
+
+      - name: Publish to npm via Trusted Publishing
+        if: steps.meta.outputs.dry_run != 'true' && steps.npm-state.outputs.published != 'true'
+        run: |
+          set -euo pipefail
+          # OIDC only: a stray NODE_AUTH_TOKEN (e.g. injected by
+          # setup-node registry-url, which this workflow deliberately
+          # does not set) would break Trusted Publishing.
+          unset NODE_AUTH_TOKEN
+          npm publish --provenance --access public
+
+      - name: Create GitHub Release if missing
+        if: steps.meta.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "v$VERSION" > /dev/null 2>&1; then
+            echo "GitHub Release v$VERSION already exists; skipping."
+          else
+            gh release create "v$VERSION" --title "v$VERSION" --notes-file release-notes.md
+          fi
+
+      - name: Dry-run summary
+        if: steps.meta.outputs.dry_run == 'true'
+        env:
+          NAME: ${{ steps.meta.outputs.name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PUBLISHED: ${{ steps.npm-state.outputs.published }}
+        run: |
+          echo "Dry run OK. A tag push would:"
+          echo "  - publish $NAME@$VERSION via npm Trusted Publishing (already on npm: $PUBLISHED)"
+          echo "  - create GitHub Release v$VERSION from the changelog section"
+          echo "Nothing was published."
