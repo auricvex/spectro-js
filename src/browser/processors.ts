@@ -304,10 +304,9 @@ export class BrowserLogProcessor implements LogRecordProcessor {
       const forceKept = eventName === 'spectro.browser.error';
       if (!this.#hooks.isSessionSampled() && !forceKept) {
         // Sampled-out session: logs and events are wholly out (7.3).
-        // There is no sampled-out log counter in the shared
-        // diagnostics shape, so the drop is counted in exportDropped
-        // rather than lost silently (see spec amendment proposal).
-        diagnostics.increment('exportDropped');
+        // Counted in logRecordsSampledOut, never exportDropped:
+        // exportDropped stays an export-failure signal (spec 4.6).
+        diagnostics.increment('logRecordsSampledOut');
         return;
       }
       const correlation = this.#hooks.correlationAttributes();

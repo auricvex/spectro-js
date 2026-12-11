@@ -12,6 +12,7 @@ export function emptyDiagnostics(): Diagnostics {
     spansForceKept: 0,
     spansDroppedQueueFull: 0,
     logRecordsEmitted: 0,
+    logRecordsSampledOut: 0,
     logRecordsDroppedQueueFull: 0,
     eventsEmitted: 0,
     errorsCaptured: 0,

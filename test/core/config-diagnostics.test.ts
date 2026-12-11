@@ -120,6 +120,7 @@ describe('core/diagnostics', () => {
       'initIgnored',
       'logRecordsDroppedQueueFull',
       'logRecordsEmitted',
+      'logRecordsSampledOut',
       'redactionErrors',
       'redactionsApplied',
       'relayRateLimited',
@@ -135,7 +136,7 @@ describe('core/diagnostics', () => {
     ]);
     // lastExportError appears only once an export has failed.
     store.setLastExportError(new Error('boom'), 500);
-    expect(Object.keys(store.snapshot()).length).toBe(27);
+    expect(Object.keys(store.snapshot()).length).toBe(28);
     expect(store.snapshot().lastExportError).toBe('Error HTTP 500');
   });
 

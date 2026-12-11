@@ -139,7 +139,8 @@ describe('browser/consent-toggle-purge (case 3)', () => {
       (record) => (record['body'] as Record<string, unknown>)['stringValue'],
     );
     expect(bodies).not.toContain('sampled out log');
-    expect(diagnostics().exportDropped).toBeGreaterThanOrEqual(1);
+    expect(diagnostics().logRecordsSampledOut).toBeGreaterThanOrEqual(1);
+    expect(diagnostics().exportDropped).toBe(0);
   });
 
   it('duplicate init is idempotent and never double-wraps fetch (browser/lifecycle-hmr)', async () => {

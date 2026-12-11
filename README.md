@@ -25,28 +25,27 @@ OTEL_EXPORTER_OTLP_ENDPOINT=https://example.com/otel
 OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer%20<token>  # server env only
 ```
 
-> **Status: pre-release, Phase 1 (Node.js core).** spectro is not yet
-> published to npm and must not be used in production. The Node.js
-> entry and the testing harness are built in this repository; the
-> browser entry and relay follow in Phase 2 and the SvelteKit
-> integration in Phase 3. Unbuilt entry points throw a clear
-> not-yet-implemented error — spectro never fakes telemetry
-> collection. The table below states exactly what exists.
+> **Status: pre-release, Phase 2 (Node.js + browser + relay).**
+> spectro is not yet published to npm and must not be used in
+> production. The Node.js, browser, relay, and testing entries are
+> built in this repository; the SvelteKit integration follows in
+> Phase 3. Unbuilt entry points throw a clear not-yet-implemented
+> error — spectro never fakes telemetry collection. The table below
+> states exactly what exists.
 
 | Entry point                                                            | Status                                                           |
 | ---------------------------------------------------------------------- | ---------------------------------------------------------------- |
 | `@auricvex/spectro` (types, universal `traced()` / `logger`)           | Available; helpers are safe no-ops until a runtime `init()`      |
 | `@auricvex/spectro/node`                                               | Phase 1: `init()`, guard, logger, `traced()`, diagnostics        |
 | `@auricvex/spectro/testing`                                            | Phase 1: fake OTLP upstream, captured telemetry, reset for tests |
-| `@auricvex/spectro/browser`                                            | Coming in Phase 2 — not working yet                              |
-| `@auricvex/spectro/relay`                                              | Coming in Phase 2 — not working yet                              |
+| `@auricvex/spectro/browser`                                            | Phase 2: `init()`, navigation/vitals/errors/actions, fetch spans |
+| `@auricvex/spectro/relay`                                              | Phase 2: standalone same-origin relay handler                    |
 | `@auricvex/spectro/sveltekit` and `@auricvex/spectro/sveltekit/client` | Coming in Phase 3 — sketch below, not working yet                |
 
 ## Design contract
 
 - **One call per runtime.** Server: one `init()`. Browser: one
-  `init()` (Phase 2). SvelteKit: three small files, nothing else
-  (Phase 3).
+  `init()`. SvelteKit: three small files, nothing else (Phase 3).
 - **One required field.** `serviceName` — from config, or from
   `OTEL_SERVICE_NAME` on the server. Everything else has a safe
   default or comes from standard `OTEL_*` environment variables.
@@ -321,16 +320,92 @@ spectro owns the providers SvelteKit's native spans flow through and
 adds RED metrics and error handling around them; it never duplicates
 the native spans.
 
-## Browser and relay (coming in Phase 2 — not working yet)
+## Browser
 
-One browser `init()` for navigation, Core Web Vitals, errors, user
-actions, and fetch spans, with a consent gate that beats every
-force-keep rule, sending to a same-origin relay that validates,
-redacts, and stamps browser telemetry before forwarding it upstream —
-so upstream credentials never reach the browser. The browser
-configuration type has no credential fields, by construction. Not
-built yet; the `/browser` and `/relay` entry points currently throw
-not-yet-implemented errors.
+One browser `init()` collects navigation, Core Web Vitals, errors,
+minimal user actions, fetch spans (with `traceparent` propagation),
+and logs, sending OTLP/JSON to the same-origin relay by default:
+
+```ts
+// Example service — browser entry point
+import { init, logger, setEnabled, setUser } from '@auricvex/spectro/browser';
+
+init({
+  serviceName: 'example-service',
+  // relayPath defaults to '/__spectro'; telemetry posts to
+  // /__spectro/v1/traces and /__spectro/v1/logs on this origin.
+  // Consent gate: nothing is collected before grant.
+  enabled: () => document.cookie.includes('consent=granted'),
+});
+
+setUser({ id: 'example-user' }); // opaque ID only; no email/name fields exist
+logger.info('checkout started');
+// When the user changes their mind:
+setEnabled(false); // removes instrumentations, purges queues, clears the user
+```
+
+The browser configuration type has no credential fields, by
+construction — there is nowhere to put a token. Sampling is
+session-based (default ratio `1.0`; set `sampling: { ratio: 0.1 }`
+for high-traffic public sites); errors are force-kept in sampled-out
+sessions under a rate cap, but consent beats force-keep always:
+while consent is off, instrumentations are not installed and nothing
+is collected or backfilled. Final flush on page hide uses
+`sendBeacon` within a combined 56 KiB budget; delivery is
+at-least-once, so backends must tolerate duplicate batches.
+Sampled-out logs and events increment `logRecordsSampledOut` in
+`diagnostics()`; `exportDropped` counts only export failures.
+
+Generic mode posts directly to an OTLP endpoint instead of the
+relay — for a same-origin proxy that injects credentials
+server-side, or a collector with its own ingress controls:
+
+```ts
+init({ serviceName: 'example-service', endpoint: 'https://example.com/otel' });
+```
+
+`endpoint` and `relayPath` are mutually exclusive. A long-lived
+token placed in browser code by hand is public credential
+disclosure; the relay below is the recommended default.
+
+## Relay
+
+The relay holds upstream credentials server-side, validates and
+limits what the browser sends, redacts again, stamps identity the
+client cannot forge, and forwards canonical OTLP/JSON upstream.
+Mount the standalone handler on your server at the browser
+client's relay path:
+
+```ts
+// Example service — server route handling /__spectro/v1/*
+import { createRelayHandler } from '@auricvex/spectro/relay';
+
+const handler = createRelayHandler({
+  serviceName: 'example-service',
+  trustedOrigin: 'https://example.com', // exact origin; same-origin only
+  // upstreamEndpoint + upstream credentials come from
+  // OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_EXPORTER_OTLP_HEADERS.
+  auth: async (request) => {
+    const session = await getSession(request); // app code
+    return session ? { subjectId: session.userId } : false;
+  },
+  getClientAddress: (request) => platformClientAddress(request), // app code
+});
+
+// In your framework's route handler:
+export const POST = (request: Request) => handler(request);
+```
+
+The relay is fail-closed: without `auth` or an explicit
+`allowAnonymous: true`, every request is rejected. It accepts
+OTLP/JSON only (protobuf gets `415`), requires a matching `Origin`,
+rate-limits before and after auth, caps wire/decompressed body size
+and record counts, strips client-asserted identity (`user.id`,
+`service.*`), and never forwards client `Authorization`/`Cookie`
+headers or the original body. `handler.diagnostics()` exposes the
+relay counters. A missing upstream endpoint (neither
+`upstreamEndpoint` nor `OTEL_EXPORTER_OTLP_ENDPOINT`) throws at
+handler creation, not on the first request.
 
 ## Security
 

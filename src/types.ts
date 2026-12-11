@@ -82,6 +82,8 @@ export interface Diagnostics {
   spansForceKept: number;
   spansDroppedQueueFull: number;
   logRecordsEmitted: number;
+  /** Log records/events dropped because the session/span was sampled out. */
+  logRecordsSampledOut: number;
   logRecordsDroppedQueueFull: number;
   /** Browser events (log records on the wire, counted only here). */
   eventsEmitted: number;
