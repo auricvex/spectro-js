@@ -1,0 +1,117 @@
+{
+  "name": "@auricvex/spectro",
+  "version": "0.0.0",
+  "description": "spectro for JavaScript/TypeScript: simple observability collection for Node.js, the browser, and SvelteKit over OTLP",
+  "license": "MIT",
+  "author": "Ade M Ramdani <auricvex@gmail.com>",
+  "homepage": "https://github.com/auricvex/spectro-js#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/auricvex/spectro-js.git"
+  },
+  "bugs": {
+    "url": "https://github.com/auricvex/spectro-js/issues"
+  },
+  "keywords": [
+    "opentelemetry",
+    "observability",
+    "tracing",
+    "logging",
+    "metrics",
+    "otlp",
+    "sveltekit"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "packageManager": "pnpm@12.29.0",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./node": {
+      "types": "./dist/node/index.d.ts",
+      "default": "./dist/node/index.js"
+    },
+    "./browser": {
+      "types": "./dist/browser/index.d.ts",
+      "default": "./dist/browser/index.js"
+    },
+    "./sveltekit": {
+      "types": "./dist/sveltekit/index.d.ts",
+      "default": "./dist/sveltekit/index.js"
+    },
+    "./sveltekit/client": {
+      "types": "./dist/sveltekit/client.d.ts",
+      "default": "./dist/sveltekit/client.js"
+    },
+    "./relay": {
+      "types": "./dist/relay/index.d.ts",
+      "default": "./dist/relay/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing/index.d.ts",
+      "default": "./dist/testing/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check --error-on-warnings .",
+    "format": "biome format --write . && biome check --write --formatter-enabled=false --linter-enabled=false .",
+    "format:check": "biome format .",
+    "check": "pnpm format:check && pnpm lint && pnpm typecheck",
+    "test": "vitest run",
+    "publint": "publint",
+    "attw": "attw --pack . --profile esm-only",
+    "check:tarball": "node scripts/check-tarball.mjs",
+    "check:licenses": "node scripts/check-licenses.mjs",
+    "package": "pnpm build && pnpm publint && pnpm attw && pnpm check:tarball",
+    "changeset": "changeset"
+  },
+  "dependencies": {
+    "@opentelemetry/context-async-hooks": "^3.1.2",
+    "@opentelemetry/core": "^3.1.2",
+    "@opentelemetry/exporter-logs-otlp-http": "^0.302.0",
+    "@opentelemetry/exporter-metrics-otlp-http": "^0.302.0",
+    "@opentelemetry/exporter-trace-otlp-http": "^0.302.0",
+    "@opentelemetry/resources": "^3.1.2",
+    "@opentelemetry/sdk-logs": "^3.1.2",
+    "@opentelemetry/sdk-metrics": "^3.1.2",
+    "@opentelemetry/sdk-trace": "^3.1.2",
+    "@opentelemetry/semantic-conventions": "^1.45.0"
+  },
+  "peerDependencies": {
+    "@opentelemetry/api": "^1.10.0",
+    "@sveltejs/kit": "^2.70.0 || ^3.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@sveltejs/kit": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@arethetypeswrong/cli": "^0.18.5",
+    "@biomejs/biome": "2.6.10",
+    "@changesets/cli": "^3.1.0",
+    "@opentelemetry/api": "1.10.0",
+    "@types/node": "^24.19.5",
+    "publint": "^0.3.25",
+    "tsdown": "^0.23.10",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2"
+  }
+}
