@@ -1,0 +1,83 @@
+name: Package
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${ github.ref }
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: Build, publint, types, tarball (Node 24.24.0)
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: ["24.24.0"]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Enable Corepack (pnpm from packageManager field)
+        run: corepack enable
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      # tsdown requires Node ^22.18.0 || ^24.11.0, so the build runs on
+      # current LTS. The 22.15.0 floor is verified by the consumer job
+      # below installing the built tarball.
+      - name: Build
+        run: pnpm build
+      - name: publint
+        run: pnpm publint
+      - name: are-the-types-wrong
+        run: pnpm attw
+      - name: Tarball contents
+        run: pnpm check:tarball
+      - name: Pack tarball for the clean-consumer job
+        run: npm pack
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-tarball
+          path: "*.tgz"
+          if-no-files-found: error
+
+  consumer:
+    name: Clean consumer (Node 22.15.0 floor)
+    runs-on: ubuntu-latest
+    needs: package
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: package-tarball
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22.15.0"
+      - name: Install tarball into a clean project and import every entry
+        run: |
+          mkdir consumer && cd consumer
+          npm init -y > /dev/null
+          npm pkg set type=module
+          npm install --no-audit --no-fund ../*.tgz @opentelemetry/api@1.10.0
+          node --input-type=module <<'EOF'
+          import { logger, traced } from '@auricvex/spectro';
+          import { diagnostics } from '@auricvex/spectro/node';
+          import '@auricvex/spectro/browser';
+          import '@auricvex/spectro/sveltekit';
+          import '@auricvex/spectro/sveltekit/client';
+          import '@auricvex/spectro/relay';
+          import { resetSpectroForTests } from '@auricvex/spectro/testing';
+
+          logger.info('consumer smoke');
+          const value = await traced('consumer.operation', async () => 42);
+          if (value !== 42) throw new Error('traced returned wrong value');
+          if (diagnostics().spansStarted !== 0) throw new Error('diagnostics not zero');
+          await resetSpectroForTests();
+          console.log('clean consumer OK on', process.version);
+          EOF
