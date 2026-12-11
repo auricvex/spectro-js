@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { init, type NodeConfig } from '../../src/node/index.js';
 import { handle, type SpectroRequestEvent } from '../../src/sveltekit/index.js';
+import { observeResponse, traceparentTransform } from '../../src/sveltekit/response.js';
 import {
   type CapturedMetric,
   type FakeUpstream,
@@ -29,13 +30,19 @@ let upstream: FakeUpstream | undefined;
 
 function makeEvent(
   path: string,
-  options: { method?: string; routeId?: string | null; signal?: AbortSignal } = {},
+  options: {
+    method?: string;
+    routeId?: string | null;
+    signal?: AbortSignal;
+    headers?: Record<string, string>;
+  } = {},
 ): SpectroRequestEvent {
   const url = new URL(path, 'https://example.com');
   return {
     request: new Request(url, {
       method: options.method ?? 'GET',
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      ...(options.headers !== undefined ? { headers: options.headers } : {}),
     }),
     url,
     route: { id: options.routeId === undefined ? '/' : options.routeId },
@@ -340,5 +347,213 @@ describe('sveltekit/red-metrics-streaming', () => {
     expect(duration[0]?.attributes['http.request.method']).toBe('HEAD');
     expect(duration[0]?.attributes['error.type']).toBeUndefined();
     expect(activeMetrics()[activeMetrics().length - 1]?.value).toBe(0);
+  });
+});
+
+describe('sveltekit/abort-before-response', () => {
+  it('abort while resolve is pending completes immediately, no status_code', async () => {
+    const guard = await initWithUpstream();
+    const abort = new AbortController();
+    let settleResolve: (response: Response) => void = () => {};
+    const pending = new Promise<Response>((resolve) => {
+      settleResolve = resolve;
+    });
+    const handled = handle({
+      event: makeEvent('/slow', { routeId: '/slow', signal: abort.signal }),
+      resolve: () => pending,
+    });
+    abort.abort();
+    // RED and gauge complete before resolve settles.
+    await guard.flush();
+    const duration = durationMetrics();
+    expect(duration).toHaveLength(1);
+    expect(duration[0]?.count).toBe(1);
+    expect(duration[0]?.attributes['http.route']).toBe('/slow');
+    expect(duration[0]?.attributes['error.type']).toBe('aborted');
+    expect(duration[0]?.attributes['http.response.status_code']).toBeUndefined();
+    expect(activeMetrics()[activeMetrics().length - 1]?.value).toBe(0);
+    // The fallback span ended with error.type and no status.
+    const spans = upstream?.captured().spans ?? [];
+    const span = spans.find((entry) => entry.name === 'GET /slow');
+    expect(span?.attributes['error.type']).toBe('aborted');
+    expect(span?.attributes['http.response.status_code']).toBeUndefined();
+    // Late response: body cancelled, no second completion.
+    let bodyCancelled = false;
+    const lateBody = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode('late'));
+      },
+      cancel() {
+        bodyCancelled = true;
+      },
+    });
+    settleResolve(new Response(lateBody, { status: 200 }));
+    const response = await handled;
+    expect(response.status).toBe(200);
+    await sleep(10);
+    expect(bodyCancelled).toBe(true);
+    await guard.flush();
+    expect(durationMetrics()[0]?.count).toBe(1);
+  });
+
+  it('abort then late throw: suppressed, exactly once, original rethrown', async () => {
+    const guard = await initWithUpstream();
+    const abort = new AbortController();
+    let rejectResolve: (error: Error) => void = () => {};
+    const pending = new Promise<Response>((_resolve, reject) => {
+      rejectResolve = reject;
+    });
+    const sentinel = new Error('late downstream failure');
+    const handled = handle({
+      event: makeEvent('/slow', { routeId: '/slow', signal: abort.signal }),
+      resolve: () => pending,
+    });
+    abort.abort();
+    rejectResolve(sentinel);
+    await expect(handled).rejects.toBe(sentinel);
+    await guard.flush();
+    const duration = durationMetrics();
+    expect(duration).toHaveLength(1);
+    expect(duration[0]?.count).toBe(1);
+    expect(duration[0]?.attributes['error.type']).toBe('aborted');
+    expect(duration[0]?.attributes['http.response.status_code']).toBeUndefined();
+    expect(activeMetrics()[activeMetrics().length - 1]?.value).toBe(0);
+    // No downstream error log for the suppressed late throw.
+    const errorLogs = (upstream?.captured().logs ?? []).filter((log) => log.level === 'error');
+    expect(errorLogs).toHaveLength(0);
+  });
+
+  it('HEAD aborted before the response is recorded as aborted', async () => {
+    const guard = await initWithUpstream();
+    const abort = new AbortController();
+    let settleResolve: (response: Response) => void = () => {};
+    const pending = new Promise<Response>((resolve) => {
+      settleResolve = resolve;
+    });
+    const handled = handle({
+      event: makeEvent('/slow', { method: 'HEAD', routeId: '/slow', signal: abort.signal }),
+      resolve: () => pending,
+    });
+    abort.abort();
+    settleResolve(new Response('late', { status: 200 }));
+    await handled;
+    await guard.flush();
+    const duration = durationMetrics();
+    expect(duration).toHaveLength(1);
+    expect(duration[0]?.attributes['http.request.method']).toBe('HEAD');
+    expect(duration[0]?.attributes['error.type']).toBe('aborted');
+    expect(duration[0]?.attributes['http.response.status_code']).toBeUndefined();
+  });
+});
+
+describe('sveltekit/etag-and-discarded-bodies', () => {
+  it('etag revalidation completes RED as 304 and cancels the discarded body', async () => {
+    const guard = await initWithUpstream();
+    let bodyCancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode('cached page'));
+      },
+      cancel() {
+        bodyCancelled = true;
+      },
+    });
+    const response = await handle({
+      event: makeEvent('/cached', {
+        routeId: '/cached',
+        headers: { 'if-none-match': '"example-etag"' },
+      }),
+      resolve: async () => new Response(body, { status: 200, headers: { etag: '"example-etag"' } }),
+    });
+    expect(response.status).toBe(200);
+    await sleep(10);
+    expect(bodyCancelled).toBe(true);
+    await guard.flush();
+    const duration = durationMetrics();
+    expect(duration).toHaveLength(1);
+    expect(duration[0]?.count).toBe(1);
+    expect(duration[0]?.attributes['http.response.status_code']).toBe(304);
+    expect(duration[0]?.attributes['error.type']).toBeUndefined();
+    expect(activeMetrics()[activeMetrics().length - 1]?.value).toBe(0);
+  });
+
+  it('weak etag validator also anticipates the 304', async () => {
+    const guard = await initWithUpstream();
+    const response = await handle({
+      event: makeEvent('/cached', {
+        routeId: '/cached',
+        headers: { 'if-none-match': 'W/"example-etag"' },
+      }),
+      resolve: async () =>
+        new Response('cached page', { status: 200, headers: { etag: '"example-etag"' } }),
+    });
+    expect(response.status).toBe(200);
+    await guard.flush();
+    expect(durationMetrics()[0]?.attributes['http.response.status_code']).toBe(304);
+  });
+
+  it('discarded body completes via the finalization backstop exactly once', async () => {
+    let held: (() => void) | undefined;
+    let unregistered = false;
+    const registry = {
+      register: (_target: object, callback: () => void) => {
+        held = callback;
+      },
+      unregister: () => {
+        unregistered = true;
+      },
+    };
+    let sourceCancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode('chunk'));
+      },
+      cancel() {
+        sourceCancelled = true;
+      },
+    });
+    const outcomes: string[] = [];
+    const observed = observeResponse(
+      new Response(body, { status: 302, headers: { location: '/elsewhere' } }),
+      undefined,
+      (outcome) => outcomes.push(`${outcome.kind}:${outcome.status}`),
+      registry,
+    );
+    expect(observed.streaming).toBe(true);
+    // Simulate GC of the discarded wrapper (the data-request
+    // redirect conversion shape: body dropped unread).
+    held?.();
+    await sleep(10);
+    expect(outcomes).toEqual(['discarded:302']);
+    expect(sourceCancelled).toBe(true);
+    expect(unregistered).toBe(true);
+    held?.();
+    expect(outcomes).toEqual(['discarded:302']);
+  });
+});
+
+describe('sveltekit/traceparent-transform', () => {
+  it('always returns html, never undefined, and strips duplicate metas', () => {
+    const transform = traceparentTransform(
+      '00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01',
+    );
+    // No landmark yet: chunk returned unchanged, not undefined
+    // (sequence composition coalesces undefined to '').
+    expect(transform({ html: '<p>early</p>', done: false })).toBe('<p>early</p>');
+    const injected = transform({
+      html:
+        '<html><head><meta name="spectro-traceparent" content="stale">' +
+        '<meta content="stale-2" name="spectro-traceparent"></head><body>x</body></html>',
+      done: false,
+    });
+    expect(injected.split('spectro-traceparent')).toHaveLength(2);
+    expect(injected).toContain('content="00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-');
+    expect(injected).not.toContain('stale');
+    // Later chunks: duplicates stripped, no second injection.
+    const later = transform({
+      html: '<meta name="spectro-traceparent" content="stale-3"><p>late</p>',
+      done: true,
+    });
+    expect(later).toBe('<p>late</p>');
   });
 });

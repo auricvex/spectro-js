@@ -2,6 +2,7 @@ import { context, TraceFlags, trace } from '@opentelemetry/api';
 
 import { markDroppedTrace } from '../core/dropped-traces.js';
 import { getInstanceState } from '../core/lifecycle.js';
+import { normalizeRoutePattern } from '../core/url.js';
 import {
   getNodeInstanceInternals,
   type NodeInstanceInternals,
@@ -91,11 +92,15 @@ export function warnOnce(owner: object | undefined, key: string, message: string
   }
 }
 
-/** Route pattern for metrics/attributes; never a concrete path. */
+/**
+ * Route pattern for metrics/attributes; never a concrete path.
+ * Charset/length-capped: an invalid or oversized route ID
+ * falls back to `unmatched` rather than becoming a
+ * high-cardinality attribute value.
+ */
 export function routePattern(event: SpectroRequestEvent | undefined): string {
   try {
-    const id = event?.route?.id;
-    return typeof id === 'string' && id.trim().length > 0 ? id : 'unmatched';
+    return normalizeRoutePattern(event?.route?.id) ?? 'unmatched';
   } catch {
     return 'unmatched';
   }
@@ -230,4 +235,45 @@ export function stampDroppedSpans(
       markDroppedTrace(spanContext.traceId);
     }
   }
+}
+
+/**
+ * True when this request is SvelteKit prerendering at build
+ * time. Kit exposes no event flag for it; two signals exist in
+ * both supported majors (verified in the installed Kit
+ * source):
+ *
+ * - The prerender origin defaults to
+ *   `http://sveltekit-prerender` (`paths.origin` unset), so
+ *   `event.url.origin` is that literal during prerendering.
+ * - When `paths.origin` is configured, the origin is the real
+ *   one, but `event.getClientAddress()` throws
+ *   "Cannot read clientAddress during prerendering" — the
+ *   prerenderer supplies a throwing implementation. Calling it
+ *   is a pure read on real adapters; any other throw (adapter
+ *   without address support, missing forwarded header) is not
+ *   prerendering and the request proceeds normally.
+ */
+export function isPrerenderRequest(event: SpectroRequestEvent): boolean {
+  try {
+    if (event.url?.origin === 'http://sveltekit-prerender') {
+      return true;
+    }
+  } catch {
+    // Fall through to the address check.
+  }
+  try {
+    if (new URL(event.request.url).origin === 'http://sveltekit-prerender') {
+      return true;
+    }
+  } catch {
+    // Malformed request URL; the address check still applies.
+  }
+  try {
+    event.getClientAddress();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : '';
+    return message.includes('during prerendering');
+  }
+  return false;
 }

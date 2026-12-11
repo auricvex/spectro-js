@@ -24,13 +24,15 @@
 import { context, ROOT_CONTEXT, type Span, SpanKind, trace } from '@opentelemetry/api';
 import { W3CTraceContextPropagator } from '@opentelemetry/core';
 
+import { markErrorRecorded } from '../core/error-dedupe.js';
 import { extractErrorInfo } from '../core/fingerprint.js';
-import { handleServerError, recordDownstreamError, thrownStatus } from './errors.js';
+import { downstreamStatus, handleServerError, recordDownstreamError } from './errors.js';
 import { handleRelayRequest, relaySignal, warnOnBaseMismatch } from './relay.js';
 import { observeResponse, traceparentTransform } from './response.js';
 import {
   activeSpan,
   instanceState,
+  isPrerenderRequest,
   requestMethod,
   rootSpan,
   routePattern,
@@ -112,11 +114,23 @@ function relayUnavailableResponse(): Response {
  * uninstrumented and relay paths return 503 — never a crash
  * (spec section 4.8).
  */
-export async function handle(input: SpectroHandleInput): Promise<Response> {
+export async function handle<E extends SpectroRequestEvent>(
+  input: SpectroHandleInput<E>,
+): Promise<Response> {
   const event = input.event;
   const resolve = input.resolve;
   const pathname = pathnameOf(event);
   const state = serverState();
+
+  if (isPrerenderRequest(event)) {
+    // Build-time prerendering is not a user request: no relay
+    // interception, no RED metrics, no trace-context injection
+    // (a baked-in build trace ID in the static HTML would link
+    // every visitor to a build-time trace), and the native
+    // spans are stamped/marked so they never export.
+    stampDroppedSpans(event, 'spectro.prerender');
+    return resolve(event);
+  }
 
   if (state === undefined) {
     if (instanceState() === 'uninitialized') {
@@ -170,7 +184,7 @@ export async function handle(input: SpectroHandleInput): Promise<Response> {
 
   let fallbackSpan: SpectroSpanLike | undefined;
   let completed = false;
-  const complete = (statusCode: number, errorType?: string): void => {
+  const complete = (statusCode: number | undefined, errorType?: string): void => {
     if (completed) {
       return;
     }
@@ -180,7 +194,9 @@ export async function handle(input: SpectroHandleInput): Promise<Response> {
       state.internals.recordHttpServerRequest({
         method,
         route: routeAtCompletion !== 'unmatched' ? routeAtCompletion : routeAtStart,
-        statusCode,
+        // Absent when no response was ever sent (abort while
+        // resolve was pending): no fabricated status attribute.
+        ...(statusCode !== undefined ? { statusCode } : {}),
         durationSeconds: Math.max(0, (performance.now() - startedAt) / 1000),
         ...(errorType !== undefined ? { errorType } : {}),
       });
@@ -189,8 +205,13 @@ export async function handle(input: SpectroHandleInput): Promise<Response> {
     }
     if (fallbackSpan !== undefined) {
       try {
-        fallbackSpan.setAttribute('http.response.status_code', statusCode);
-        if (errorType !== undefined && (statusCode >= 500 || errorType === 'aborted')) {
+        if (statusCode !== undefined) {
+          fallbackSpan.setAttribute('http.response.status_code', statusCode);
+        }
+        if (
+          errorType !== undefined &&
+          ((statusCode !== undefined && statusCode >= 500) || errorType === 'aborted')
+        ) {
           fallbackSpan.setAttribute('error.type', errorType);
         }
       } catch {
@@ -303,17 +324,80 @@ export async function handle(input: SpectroHandleInput): Promise<Response> {
         : { transformPageChunk: traceparentTransform(injectionTraceparent) },
     );
 
+  // Abort while resolve is still pending: the client is gone
+  // before any response existed, so RED/gauge/fallback-span
+  // complete immediately with error.type=aborted and NO
+  // status_code attribute (none was sent). Resolve is still
+  // awaited — handle must return its response to SvelteKit —
+  // but a late body is cancelled and a late throw records
+  // nothing further. Exactly-once against a late return/throw
+  // is the `completed` guard in complete(). A HEAD request
+  // aborted before its response is an abort like any other;
+  // only post-response HEAD body cancellation is routine.
+  let requestSignal: AbortSignal | undefined;
+  try {
+    requestSignal = event.request.signal;
+  } catch {
+    requestSignal = undefined;
+  }
+  let abortRecorded = false;
+  const onAbortBeforeResponse = (): void => {
+    if (completed) {
+      return;
+    }
+    abortRecorded = true;
+    complete(undefined, 'aborted');
+  };
+  try {
+    if (requestSignal !== undefined) {
+      if (requestSignal.aborted) {
+        onAbortBeforeResponse();
+      } else {
+        requestSignal.addEventListener('abort', onAbortBeforeResponse, { once: true });
+      }
+    }
+  } catch {
+    // Abort observation is best-effort.
+  }
+  const removeAbortListener = (): void => {
+    try {
+      requestSignal?.removeEventListener('abort', onAbortBeforeResponse);
+    } catch {
+      // A hostile signal object must not break completion.
+    }
+  };
+
   let response: Response;
   try {
     response = await context.with(parentContext, runResolve);
   } catch (error) {
+    removeAbortListener();
+    if (abortRecorded) {
+      // Late throw after the abort already completed the
+      // request: suppress the downstream-error record (and,
+      // via the mark, handleError's repeat of it).
+      markErrorRecorded(error);
+      throw error;
+    }
     recordDownstreamError(state, event, error, fallbackSpan);
-    complete(thrownStatus(error) ?? 500, extractErrorInfo(error).name);
+    complete(downstreamStatus(error) ?? 500, extractErrorInfo(error).name);
     throw error;
   }
+  removeAbortListener();
 
   if (!(response instanceof Response)) {
     complete(500, 'error');
+    return response;
+  }
+  if (abortRecorded) {
+    // The client left while resolve ran; the late body will
+    // never be read. Cancel it so upstream work stops, and
+    // return the response for SvelteKit/adapter disposal.
+    try {
+      void response.body?.cancel().catch(() => undefined);
+    } catch {
+      // Body already disturbed or locked.
+    }
     return response;
   }
   if (!enabled) {
@@ -323,25 +407,33 @@ export async function handle(input: SpectroHandleInput): Promise<Response> {
     complete(response.status);
     return response;
   }
-
-  let requestSignal: AbortSignal | undefined;
-  try {
-    requestSignal = event.request.signal;
-  } catch {
-    requestSignal = undefined;
+  if (isEtagRevalidation(event, response)) {
+    // SvelteKit answers a matching If-None-Match with a 304
+    // and discards this 200 body unread. Anticipate it:
+    // complete RED as the 304 the client receives, bring the
+    // gauge down now, and cancel the discarded body instead
+    // of leaving it to the finalization backstop.
+    complete(304);
+    try {
+      void response.body?.cancel().catch(() => undefined);
+    } catch {
+      // Body already disturbed or locked.
+    }
+    return response;
   }
+
   let observed: ReturnType<typeof observeResponse>;
   try {
     observed = observeResponse(response, requestSignal, (outcome) => {
-      if (outcome.kind === 'complete') {
-        complete(response.status);
+      if (outcome.kind === 'complete' || outcome.kind === 'discarded') {
+        complete(outcome.status);
       } else if (outcome.kind === 'aborted') {
         // A HEAD response has no body to abort; adapters cancel
         // the discarded body as a matter of course.
-        complete(response.status, method === 'HEAD' ? undefined : 'aborted');
+        complete(outcome.status, method === 'HEAD' ? undefined : 'aborted');
       } else {
         recordDownstreamError(state, event, outcome.error, fallbackSpan);
-        complete(response.status, extractErrorInfo(outcome.error).name);
+        complete(outcome.status, extractErrorInfo(outcome.error).name);
       }
     });
   } catch {
@@ -354,6 +446,34 @@ export async function handle(input: SpectroHandleInput): Promise<Response> {
     complete(response.status);
   }
   return observed.response;
+}
+
+/**
+ * True when SvelteKit will convert this 200 response into a
+ * 304: an `etag` header whose value exactly matches the
+ * request's `if-none-match` (weak `W/` prefix ignored, as
+ * Kit does). Mirrors Kit's respond logic in both majors.
+ */
+function isEtagRevalidation(event: SpectroRequestEvent, response: Response): boolean {
+  try {
+    if (response.status !== 200) {
+      return false;
+    }
+    const etag = response.headers.get('etag');
+    if (etag === null) {
+      return false;
+    }
+    let ifNoneMatch = event.request.headers.get('if-none-match');
+    if (ifNoneMatch === null) {
+      return false;
+    }
+    if (ifNoneMatch.startsWith('W/"')) {
+      ifNoneMatch = ifNoneMatch.substring(2);
+    }
+    return ifNoneMatch === etag;
+  } catch {
+    return false;
+  }
 }
 
 function safeScheme(event: SpectroRequestEvent): string {
@@ -373,6 +493,8 @@ function safeScheme(event: SpectroRequestEvent): string {
  * `{ error, event, status, message }` shapes; internal messages
  * never reach the client.
  */
-export function handleError(input: SpectroHandleErrorInput): SpectroHandleErrorResult {
+export function handleError<E extends SpectroRequestEvent>(
+  input: SpectroHandleErrorInput<E>,
+): SpectroHandleErrorResult {
   return handleServerError(serverState(), input);
 }

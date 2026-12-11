@@ -4,6 +4,7 @@ import type { Meter, Attributes as OtelAttributes } from '@opentelemetry/api';
 import { cleanMetricAttributes } from '../core/attributes.js';
 import type { DiagnosticsStore } from '../core/diagnostics.js';
 import type { RedactionOptions } from '../core/redaction.js';
+import { normalizeRoutePattern } from '../core/url.js';
 
 /**
  * Metrics (spec section 6.4): HTTP RED instruments with cardinality
@@ -18,7 +19,13 @@ export interface HttpServerRequestRecord {
   method: string;
   /** Route PATTERN, never a concrete path. */
   route: string;
-  statusCode: number;
+  /**
+   * Response status, when a response was sent. Omit when the
+   * request aborted before any response existed: the
+   * `http.response.status_code` attribute is then absent
+   * rather than fabricated (error.type carries the outcome).
+   */
+  statusCode?: number;
   durationSeconds: number;
   /** Normalized to a closed set inside the helper. */
   errorType?: string;
@@ -213,10 +220,15 @@ export class NodeMetrics {
       ) {
         return;
       }
+      // Charset/length-capped pattern or the unmatched bucket:
+      // a concrete path or oversized value never reaches a
+      // metric attribute (cardinality defence, spec 6.4).
       const route =
-        typeof record.route === 'string' && record.route.trim().length > 0
-          ? record.route.trim().split(/[?#]/)[0] || 'unmatched'
-          : 'unmatched';
+        record.route === 'unmatched'
+          ? 'unmatched'
+          : (normalizeRoutePattern(
+              typeof record.route === 'string' ? record.route.trim() : record.route,
+            ) ?? 'unmatched');
       const attributes: OtelAttributes = {
         'http.request.method': normalizeHttpMethod(record.method),
         'http.route': route,

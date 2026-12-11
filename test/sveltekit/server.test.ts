@@ -627,3 +627,94 @@ describe('sveltekit/disabled-states', () => {
     expect(relay.status).toBe(503);
   });
 });
+
+describe('sveltekit/prerender', () => {
+  it('prerender origin: no injection, no RED, native spans dropped, relay passes through', async () => {
+    const guard = await initWithUpstream({ sveltekit: { allowAnonymousRelay: true } });
+    const root = guard.otel.tracer().startSpan('sveltekit.handle.root', {
+      kind: SpanKind.SERVER,
+      attributes: {
+        'http.route': '/prerendered',
+        'http.url': 'http://sveltekit-prerender/prerendered',
+      },
+    });
+    const url = new URL('http://sveltekit-prerender/prerendered');
+    const event: SpectroRequestEvent = {
+      request: new Request(url),
+      url,
+      route: { id: '/prerendered' },
+      getClientAddress: () => {
+        throw new Error('Cannot read clientAddress during prerendering');
+      },
+      tracing: { root },
+    };
+    const response = await handle({
+      event,
+      resolve: htmlResolve(['<!doctype html><html><head></head><body>static</body></html>']),
+    });
+    const html = await response.text();
+    expect(html).not.toContain('spectro-traceparent');
+    root.end();
+    // Relay paths are not intercepted during prerendering.
+    let appCalls = 0;
+    const relayUrl = new URL('http://sveltekit-prerender/__spectro/v1/logs');
+    const relayResponse = await handle({
+      event: {
+        request: new Request(relayUrl, { method: 'POST' }),
+        url: relayUrl,
+        route: { id: null },
+        getClientAddress: () => {
+          throw new Error('Cannot read clientAddress during prerendering');
+        },
+      },
+      resolve: async () => {
+        appCalls += 1;
+        return new Response('app route', { status: 404 });
+      },
+    });
+    expect(relayResponse.status).toBe(404);
+    expect(appCalls).toBe(1);
+    await guard.flush();
+    const captured = upstream?.captured();
+    expect(captured?.spans).toHaveLength(0);
+    expect(
+      (captured?.metrics ?? []).filter((m) => m.name === 'http.server.request.duration'),
+    ).toHaveLength(0);
+  });
+
+  it('configured origin: prerender detected via getClientAddress throw', async () => {
+    const guard = await initWithUpstream();
+    const event = makeEvent('/prerendered', { routeId: '/prerendered' });
+    event.getClientAddress = () => {
+      throw new Error('Cannot read `clientAddress` during prerendering');
+    };
+    const response = await handle({
+      event,
+      resolve: htmlResolve(['<!doctype html><html><head></head><body>static</body></html>']),
+    });
+    expect(await response.text()).not.toContain('spectro-traceparent');
+    await guard.flush();
+    expect(
+      (upstream?.captured().metrics ?? []).filter((m) => m.name === 'http.server.request.duration'),
+    ).toHaveLength(0);
+  });
+
+  it('oversized or invalid route IDs fall back to unmatched', async () => {
+    const guard = await initWithUpstream({ sveltekit: { nativeTracing: false } });
+    for (const routeId of [`/${'a'.repeat(600)}`, '/users/12345?token=secret', '/has space']) {
+      const response = await handle({
+        event: makeEvent('/whatever', { routeId }),
+        resolve: async () => new Response('ok'),
+      });
+      await response.text();
+    }
+    await guard.flush();
+    const duration = (upstream?.captured().metrics ?? []).filter(
+      (metric) => metric.name === 'http.server.request.duration',
+    );
+    expect(duration).toHaveLength(1);
+    expect(duration[0]?.attributes['http.route']).toBe('unmatched');
+    expect(duration[0]?.count).toBe(3);
+    expect(JSON.stringify(upstream?.captured().metrics)).not.toContain('secret');
+  });
+});

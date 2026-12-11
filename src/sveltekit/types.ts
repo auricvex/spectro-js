@@ -50,23 +50,30 @@ export interface SpectroResolveOptions {
 }
 
 /**
- * SvelteKit `resolve`. Spectro calls it with its own
- * `transformPageChunk` for trace-context injection; an application
- * handle later in a `sequence` passes its own options to its
- * `resolve`, and SvelteKit composes the transforms (spectro's
- * first, so the meta tag is present before application transforms
- * see the chunk — an application transform that strips unknown
- * meta tags would remove it, which is the application's choice).
+ * SvelteKit `resolve`, generic over the application's event
+ * type so spectro's `handle` is assignable to Kit's `Handle`
+ * (and composable with `sequence`) in both supported majors:
+ * Kit's `resolve` accepts Kit's `RequestEvent`, and a
+ * non-generic spectro resolve accepting only the structural
+ * subset would not be assignable to it.
+ *
+ * Spectro calls `resolve` with its own `transformPageChunk`
+ * for trace-context injection. In a `sequence(spectroHandle,
+ * appHandle)` composition SvelteKit applies transforms in
+ * reverse handler order: the application transform runs first,
+ * spectro's second, so the injected meta tag is added after
+ * application transforms have seen the chunk and cannot be
+ * stripped by them.
  */
-export type SpectroResolve = (
-  event: SpectroRequestEvent,
+export type SpectroResolve<E extends SpectroRequestEvent = SpectroRequestEvent> = (
+  event: E,
   options?: SpectroResolveOptions,
 ) => Promise<Response>;
 
 /** Input to spectro's server `handle`. */
-export interface SpectroHandleInput {
-  event: SpectroRequestEvent;
-  resolve: SpectroResolve;
+export interface SpectroHandleInput<E extends SpectroRequestEvent = SpectroRequestEvent> {
+  event: E;
+  resolve: SpectroResolve<E>;
 }
 
 /**
@@ -76,9 +83,9 @@ export interface SpectroHandleInput {
  * is optional here and destructured tolerantly (spec 10.4); the
  * Kit 2 `message` is never reflected to the client.
  */
-export interface SpectroHandleErrorInput {
+export interface SpectroHandleErrorInput<E extends SpectroRequestEvent = SpectroRequestEvent> {
   error: unknown;
-  event?: SpectroRequestEvent;
+  event?: E;
   status?: number;
   message?: string;
   kind?: string;

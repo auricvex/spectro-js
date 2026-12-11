@@ -161,3 +161,27 @@ export function redactUrlsInText(text: string, onRedact?: () => void): string {
     return result + marker + trailing;
   });
 }
+
+const ROUTE_PATTERN = /^\/[\p{L}\p{N}\/\-._~%+,;=@!$&'*()[\]]*$/u;
+const MAX_ROUTE_PATTERN_LENGTH = 512;
+
+/**
+ * Validate a route PATTERN (SvelteKit route ID shape:
+ * `/users/[id]`, `/(group)/[[optional]]`, `/[...rest]`) for use
+ * as a metric/span attribute. Charset- and length-capped so a
+ * concrete path, a query string, or an attacker-influenced
+ * route value can never become a high-cardinality attribute;
+ * anything invalid returns undefined and callers fall back to
+ * `unmatched` or normalized paths.
+ */
+export function normalizeRoutePattern(value: unknown): string | undefined {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.length > MAX_ROUTE_PATTERN_LENGTH ||
+    !ROUTE_PATTERN.test(value)
+  ) {
+    return undefined;
+  }
+  return value;
+}

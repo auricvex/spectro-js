@@ -44,6 +44,30 @@ export function thrownStatus(error: unknown): number | undefined {
   return undefined;
 }
 
+/**
+ * Status a downstream throw will produce, including redirects
+ * (300-308): a thrown redirect is control flow with a real
+ * status, not a 500. Used for RED completion; `thrownStatus`
+ * above stays 400-599 for error classification.
+ */
+export function downstreamStatus(error: unknown): number | undefined {
+  try {
+    if (typeof error !== 'object' || error === null) {
+      return undefined;
+    }
+    const record = error as Record<string, unknown>;
+    for (const key of ['status', 'statusCode'] as const) {
+      const value = record[key];
+      if (typeof value === 'number' && Number.isInteger(value) && value >= 300 && value <= 599) {
+        return value;
+      }
+    }
+  } catch {
+    // Throwing getters fail closed to no status.
+  }
+  return undefined;
+}
+
 function recordOnSpan(span: SpectroSpanLike | undefined, error: unknown): void {
   if (span === undefined) {
     return;
