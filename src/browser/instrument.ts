@@ -26,6 +26,15 @@ export interface InstrumentHost extends FetchHost {
   onFinalFlush: () => void;
   /** Count a pre-consent buffered record discarded on grant. */
   countConsentDropped: () => void;
+  /**
+   * Forget the exact route pattern before a popstate navigation
+   * event: this listener was registered at init, before the
+   * framework's own popstate handling can supply the destination
+   * pattern, so the event must fall back to the normalized path
+   * rather than carry the previous page's pattern. The framework
+   * navigation helper re-sets the pattern afterwards.
+   */
+  clearRoutePattern: () => void;
 }
 
 export class BrowserInstrumentations {
@@ -265,6 +274,7 @@ export class BrowserInstrumentations {
     window.history.pushState = this.#wrappedPushState;
     window.history.replaceState = this.#wrappedReplaceState as History['replaceState'];
     this.#listen(window, 'popstate', () => {
+      this.#host.clearRoutePattern();
       this.handleSpaNavigation(performance.now(), 'back-forward');
     });
     // Hash-only changes emit no navigation event (7.2): the fragment
