@@ -147,4 +147,20 @@ describe('relay/origin-csrf', () => {
     );
     expect(rejected.status).toBe(403);
   });
+
+  it('trusted origin with a port requires that exact port', async () => {
+    const handler = makeHandler({ trustedOrigin: 'https://example.com:8443' });
+    const wrongPort = await handler(
+      relayRequest('traces', tracesPayload(), {
+        headers: { origin: 'https://example.com' },
+      }),
+    );
+    expect(wrongPort.status).toBe(403);
+    const exact = await handler(
+      relayRequest('traces', tracesPayload(), {
+        headers: { origin: 'https://example.com:8443' },
+      }),
+    );
+    expect(exact.status).toBe(202);
+  });
 });

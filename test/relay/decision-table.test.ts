@@ -23,11 +23,15 @@ describe('relay/decision-table', () => {
   beforeEach(() => {
     upstream = new FakeUpstream();
     upstream.install();
+    // Fail-closed / auth-wins creation warnings are asserted in
+    // their own test; keep the rest of the suite quiet.
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
+    vi.restoreAllMocks();
   });
 
   it('method and path: 405, metrics 404, unknown 404', async () => {
@@ -446,5 +450,51 @@ describe('relay/decision-table', () => {
     expect(snapshot.relayRequests).toBe(1);
     expect(handler.diagnostics().relayRequests).toBe(2);
     expect(handler.diagnostics().relayRejected).toBe(1);
+  });
+
+  it('content-type parameters pass; handler mounts under any prefix', async () => {
+    const handler = makeHandler();
+    const charset = await handler(
+      relayRequest('traces', tracesPayload(), {
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+      }),
+    );
+    expect(charset.status).toBe(202);
+
+    const mounted = await handler(
+      new Request('https://example.com/api/telemetry/v1/logs', {
+        method: 'POST',
+        headers: {
+          origin: TRUSTED_ORIGIN,
+          'content-type': 'application/json',
+          'x-spectro-client': '1',
+        },
+        body: JSON.stringify(logsPayload()),
+      }),
+    );
+    expect(mounted.status).toBe(202);
+    expect(upstream.last.url).toBe(`${UPSTREAM}/v1/logs`);
+  });
+
+  it('fail-closed and auth-wins configurations warn once at creation', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      makeHandler({ allowAnonymous: false });
+      makeHandler({ allowAnonymous: true, auth: async () => true });
+      const messages = warn.mock.calls.map((call) => String(call[0]));
+      expect(messages.some((m) => m.includes('fail-closed'))).toBe(true);
+      expect(messages.some((m) => m.includes('auth wins'))).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('auth returning an empty subject id is an auth error, not anonymous', async () => {
+    const handler = makeHandler({
+      allowAnonymous: false,
+      auth: async () => ({ subjectId: '  ' }),
+    });
+    expect((await handler(relayRequest('traces', tracesPayload()))).status).toBe(500);
+    expect(upstream.requests).toHaveLength(0);
   });
 });

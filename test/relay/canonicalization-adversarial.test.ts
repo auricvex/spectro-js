@@ -444,4 +444,109 @@ describe('relay/canonicalization-adversarial', () => {
     expect(upstream.last.redirect).toBe('manual');
     expect(JSON.stringify([...upstream.last.headers.entries()])).not.toContain('client-');
   });
+
+  it('strips identity from log records and nested log bodies', async () => {
+    const handler = makeHandler();
+    const payload = logsPayload(
+      {
+        body: {
+          kvlistValue: {
+            values: [stringAttr('user.id', 'victim'), stringAttr('note', 'kept')],
+          },
+        },
+        attributes: [
+          stringAttr('user.id', 'victim'),
+          stringAttr('service.name', 'forged'),
+          stringAttr('event.name', 'navigation'),
+        ],
+      },
+      { resourceAttributes: [stringAttr('service.name', 'forged')] },
+    );
+    expect((await handler(relayRequest('logs', payload))).status).toBe(202);
+    expect(upstream.last.body).not.toContain('victim');
+    expect(upstream.last.body).not.toContain('forged');
+    expect(upstream.last.body).toContain('kept');
+    const record = firstLogRecord(upstream.lastJson());
+    expect(attrMap(record['attributes']).has('user.id')).toBe(false);
+  });
+
+  it('duplicate allowlisted resource keys 400; stripped duplicates pass', async () => {
+    const handler = makeHandler();
+    const duplicate = tracesPayload(
+      {},
+      {
+        resourceAttributes: [stringAttr('browser.name', 'A'), stringAttr('browser.name', 'B')],
+      },
+    );
+    expect((await handler(relayRequest('traces', duplicate))).status).toBe(400);
+    const stripped = tracesPayload(
+      {},
+      {
+        resourceAttributes: [stringAttr('host.name', 'a'), stringAttr('host.name', 'b')],
+      },
+    );
+    expect((await handler(relayRequest('traces', stripped))).status).toBe(202);
+  });
+
+  it('a __proto__ attribute key cannot pollute prototypes', async () => {
+    const handler = makeHandler();
+    const payload = tracesPayload({
+      attributes: [
+        stringAttr('__proto__', 'polluted'),
+        {
+          key: 'nested',
+          value: {
+            kvlistValue: { values: [stringAttr('__proto__', 'polluted')] },
+          },
+        },
+      ],
+    });
+    expect((await handler(relayRequest('traces', payload))).status).toBe(202);
+    expect(({} as JsonRecord)['polluted']).toBeUndefined();
+    expect(upstream.last.body).toContain('__proto__');
+  });
+
+  it('total attribute cap bounds canonicalization work', async () => {
+    const handler = makeHandler({
+      limits: {
+        maxWireBytes: 5_000_000,
+        maxDecompressedBytes: 5_000_000,
+        maxRecordsPerRequest: 1000,
+      },
+    });
+    const span = (index: number): JsonRecord => ({
+      traceId: TRACE_ID,
+      spanId: SPAN_ID,
+      name: `span-${index}`,
+      startTimeUnixNano: '1700000000000000000',
+      endTimeUnixNano: '1700000000000000000',
+      attributes: Array.from({ length: 128 }, (_, i) => stringAttr(`k${i}`, 'v')),
+    });
+    const payload = {
+      resourceSpans: [
+        {
+          resource: { attributes: [] },
+          scopeSpans: [{ scope: {}, spans: Array.from({ length: 160 }, (_, i) => span(i)) }],
+        },
+      ],
+    };
+    const response = await handler(relayRequest('traces', payload));
+    expect(response.status).toBe(400);
+    expect(upstream.requests).toHaveLength(0);
+  });
+
+  it('empty payload forwards canonical empty; enum names canonicalize', async () => {
+    const handler = makeHandler();
+    expect((await handler(relayRequest('traces', { resourceSpans: [] }))).status).toBe(202);
+    expect(upstream.last.body).toBe('{"resourceSpans":[]}');
+
+    const enums = tracesPayload({
+      kind: 'SPAN_KIND_CLIENT',
+      status: { code: 'STATUS_CODE_ERROR', message: 'boom' },
+    });
+    expect((await handler(relayRequest('traces', enums))).status).toBe(202);
+    const span = firstSpan(upstream.lastJson());
+    expect(span['kind']).toBe(3);
+    expect((span['status'] as JsonRecord)['code']).toBe(2);
+  });
 });

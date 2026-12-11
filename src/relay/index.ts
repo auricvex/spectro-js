@@ -4,11 +4,8 @@
  * endpoint, holding the upstream credentials server-side
  * (spec section 8).
  *
- * The relay accepts OTLP/JSON only, validates and canonicalizes
- * every payload, stamps identity the client cannot forge, and
- * never forwards the original body. It is same-origin only and
- * fail-closed: without an auth callback or an explicit anonymous
- * opt-in, every request is rejected.
+ * OTLP/JSON only, canonicalized and identity-stamped, same-origin
+ * only, fail-closed without auth or explicit anonymous opt-in.
  */
 import { createDiagnosticsStore } from '../core/diagnostics.js';
 import type { Diagnostics } from '../types.js';
