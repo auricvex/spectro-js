@@ -1,10 +1,10 @@
 import type { DiagnosticsStore } from '../core/diagnostics.js';
+import { FINAL_FLUSH_BUDGET_BYTES, selectFinalFlush } from './final-flush.js';
 import {
   buildEnvelope,
   envelopeBytes,
   type OtlpSignal,
   type QueuedRecord,
-  truncateRecord,
   utf8Bytes,
 } from './otlp.js';
 
@@ -21,7 +21,8 @@ export const MAX_QUEUE_PER_SIGNAL = 500;
 export const FLUSH_RECORD_COUNT = 50;
 export const FLUSH_BYTES = 48 * 1024;
 export const FLUSH_INTERVAL_MILLIS = 5000;
-export const FINAL_FLUSH_BUDGET_BYTES = 56 * 1024;
+export { FINAL_FLUSH_BUDGET_BYTES } from './final-flush.js';
+
 const RETRY_DELAY_MILLIS = 2000;
 const MAX_PAUSE_MILLIS = 5 * 60 * 1000;
 const EXPORT_TIMEOUT_MILLIS = 10_000;
@@ -323,69 +324,13 @@ export class BrowserTransport {
     if (this.#closed || !this.#options.isEnabled()) {
       return Promise.resolve();
     }
-    const candidates = [...this.#queues.traces, ...this.#queues.logs].sort(
-      (a, b) => a.priority - b.priority || a.sequence - b.sequence,
-    );
+    const candidates = [...this.#queues.traces, ...this.#queues.logs];
     this.#queues = { traces: [], logs: [] };
     if (this.#timer !== undefined) {
       clearTimeout(this.#timer);
       this.#timer = undefined;
     }
-    const admitted: Record<OtlpSignal, QueuedRecord[]> = { traces: [], logs: [] };
-    // Incremental exact accounting: an envelope is a fixed base plus,
-    // per scope, a fixed wrapper, plus each record's exact bytes and
-    // separating commas. This equals buildEnvelope(...).length in
-    // UTF-8 bytes without rebuilding the envelope per candidate on
-    // the pagehide path.
-    const baseBytes: Record<OtlpSignal, number> = {
-      traces: utf8Bytes(buildEnvelope('traces', [], this.#options)),
-      logs: utf8Bytes(buildEnvelope('logs', [], this.#options)),
-    };
-    const scopeCounts = new Map<string, number>();
-    const scopeTotals: Record<OtlpSignal, number> = { traces: 0, logs: 0 };
-    let admittedBytes = 0;
-    const incrementalCost = (record: QueuedRecord): number => {
-      const key = `${record.signal}\u0000${record.scopeName}\u0000${record.scopeVersion ?? ''}`;
-      const existing = scopeCounts.get(key) ?? 0;
-      if (existing > 0) {
-        return record.bytes + 1;
-      }
-      const scope: Record<string, unknown> = { name: record.scopeName };
-      if (record.scopeVersion !== undefined) {
-        scope['version'] = record.scopeVersion;
-      }
-      const itemKey = record.signal === 'traces' ? 'spans' : 'logRecords';
-      const wrapper = JSON.stringify({ scope, [itemKey]: [] });
-      const scopeComma = scopeTotals[record.signal] > 0 ? 1 : 0;
-      const signalBase = admitted[record.signal].length === 0 ? baseBytes[record.signal] : 0;
-      return signalBase + scopeComma + utf8Bytes(wrapper) + record.bytes;
-    };
-    const admit = (record: QueuedRecord, cost: number): void => {
-      const key = `${record.signal}\u0000${record.scopeName}\u0000${record.scopeVersion ?? ''}`;
-      if ((scopeCounts.get(key) ?? 0) === 0) {
-        scopeTotals[record.signal] += 1;
-      }
-      scopeCounts.set(key, (scopeCounts.get(key) ?? 0) + 1);
-      admitted[record.signal].push(record);
-      admittedBytes += cost;
-    };
-    let dropped = 0;
-    for (const candidate of candidates) {
-      let record = candidate;
-      let cost = incrementalCost(record);
-      if (admittedBytes + cost > FINAL_FLUSH_BUDGET_BYTES) {
-        const aloneBytes = envelopeBytes(record.signal, [record], this.#options);
-        if (aloneBytes > FINAL_FLUSH_BUDGET_BYTES) {
-          record = truncateRecord(record, FINAL_FLUSH_BUDGET_BYTES);
-          cost = incrementalCost(record);
-        }
-        if (admittedBytes + cost > FINAL_FLUSH_BUDGET_BYTES) {
-          dropped += 1;
-          continue;
-        }
-      }
-      admit(record, cost);
-    }
+    const { admitted, dropped } = selectFinalFlush(candidates, this.#options);
     diagnostics.increment('exportDropped', dropped);
 
     const sends: Array<Promise<void>> = [];

@@ -1,22 +1,9 @@
-import {
-  context,
-  createNoopMeter,
-  DiagLogLevel,
-  diag,
-  logs,
-  propagation,
-  type Span,
-  SpanKind,
-  SpanStatusCode,
-  trace,
-} from '@opentelemetry/api';
-import { W3CTraceContextPropagator } from '@opentelemetry/core';
+import { context, createNoopMeter, type Span, SpanKind, SpanStatusCode } from '@opentelemetry/api';
 import { resourceFromAttributes } from '@opentelemetry/resources';
 import { LoggerProvider } from '@opentelemetry/sdk-logs';
 import {
   createAlwaysRecordSampler,
   type ReadableSpan,
-  StackContextManager,
   TracerProvider,
 } from '@opentelemetry/sdk-trace';
 
@@ -26,7 +13,7 @@ import {
 } from '../core/attributes.js';
 import type { WarnFn } from '../core/config.js';
 import { DiagnosticsStore } from '../core/diagnostics.js';
-import { errorFingerprint, extractErrorInfo, redactStackTrace } from '../core/fingerprint.js';
+import { extractErrorInfo } from '../core/fingerprint.js';
 import {
   buildConfigIdentity,
   type InstanceRecord,
@@ -47,13 +34,13 @@ import type {
   TracedOptions,
 } from '../types.js';
 import type { ResolvedBrowserConfig } from './config.js';
+import { ErrorPipeline } from './errors.js';
+import { SPECTRO_VERSION } from './instance-constants.js';
 import { BrowserInstrumentations, type NavigationType } from './instrument.js';
-import {
-  BrowserLogProcessor,
-  BrowserSampler,
-  BrowserSpanProcessor,
-  FORCE_KEEP_ATTRIBUTE,
-} from './processors.js';
+import { BrowserLogger, LEVEL_ORDER, SEVERITY_NUMBERS } from './logger.js';
+import { BrowserLogProcessor, BrowserSampler, BrowserSpanProcessor } from './processors.js';
+import { registerBrowserGlobals } from './registration.js';
+import { browserResourceAttributes, loadSessionId, randomId } from './session.js';
 import { BrowserTransport } from './transport.js';
 
 /**
@@ -64,30 +51,11 @@ import { BrowserTransport } from './transport.js';
  * removes every listener and restores fetch/history.
  */
 
-export const SPECTRO_VERSION = '0.0.0';
-const SESSION_STORAGE_KEY = 'spectro.session.id';
-const MAX_DISTINCT_FINGERPRINTS = 20;
-const MAX_ERROR_EVENTS_PER_SESSION = 100;
-const DEDUPE_WINDOW_MILLIS = 10_000;
+export { SPECTRO_VERSION } from './instance-constants.js';
+
 const DEFAULT_SHUTDOWN_TIMEOUT_MILLIS = 5000;
 const DEFAULT_FLUSH_TIMEOUT_MILLIS = 10_000;
 
-const SEVERITY_NUMBERS: Record<LogLevel, number> = {
-  trace: 1,
-  debug: 5,
-  info: 9,
-  warn: 13,
-  error: 17,
-  fatal: 21,
-};
-const LEVEL_ORDER: Record<LogLevel, number> = {
-  trace: 0,
-  debug: 1,
-  info: 2,
-  warn: 3,
-  error: 4,
-  fatal: 5,
-};
 const SPAN_KINDS: Record<NonNullable<TracedOptions['kind']>, SpanKind> = {
   internal: SpanKind.INTERNAL,
   client: SpanKind.CLIENT,
@@ -95,86 +63,6 @@ const SPAN_KINDS: Record<NonNullable<TracedOptions['kind']>, SpanKind> = {
   producer: SpanKind.PRODUCER,
   consumer: SpanKind.CONSUMER,
 };
-
-function randomId(): string {
-  try {
-    return crypto.randomUUID();
-  } catch {
-    const bytes = new Uint8Array(16);
-    crypto.getRandomValues(bytes);
-    bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
-    bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
-    const hex = [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('');
-    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-  }
-}
-
-/** Per-tab session ID in sessionStorage; memory-only when unavailable. */
-function loadSessionId(): string {
-  try {
-    const existing = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
-    if (existing !== null && /^[0-9a-f-]{36}$/i.test(existing)) {
-      return existing;
-    }
-    const created = randomId();
-    window.sessionStorage.setItem(SESSION_STORAGE_KEY, created);
-    return created;
-  } catch {
-    return randomId();
-  }
-}
-
-/** Coarse browser/OS families from the UA; never the full string. */
-function browserResourceAttributes(): Attributes {
-  const ua = navigator.userAgent ?? '';
-  let browserName: string | undefined;
-  let browserVersion: string | undefined;
-  const match = (pattern: RegExp, name: string): boolean => {
-    const found = pattern.exec(ua);
-    if (found === null) {
-      return false;
-    }
-    browserName = name;
-    browserVersion = found[1];
-    return true;
-  };
-  if (!match(/Edg\/(\d+)/, 'Edge')) {
-    if (!match(/(?:Chrome|Chromium|CriOS)\/(\d+)/, 'Chrome')) {
-      if (!match(/(?:Firefox|FxiOS)\/(\d+)/, 'Firefox')) {
-        match(/Version\/(\d+).*Safari\//, 'Safari');
-      }
-    }
-  }
-  const osName = /Windows/.test(ua)
-    ? 'Windows'
-    : /Android/.test(ua)
-      ? 'Android'
-      : /iPhone|iPad|iPod/.test(ua)
-        ? 'iOS'
-        : /CrOS/.test(ua)
-          ? 'ChromeOS'
-          : /Mac OS X|Macintosh/.test(ua)
-            ? 'macOS'
-            : /Linux/.test(ua)
-              ? 'Linux'
-              : undefined;
-  const attributes: Attributes = {};
-  if (browserName !== undefined) {
-    attributes['browser.name'] = browserName;
-  }
-  if (browserVersion !== undefined) {
-    attributes['browser.version'] = browserVersion;
-  }
-  if (osName !== undefined) {
-    attributes['os.name'] = osName;
-  }
-  return attributes;
-}
-
-interface ErrorFingerprintState {
-  count: number;
-  lastEmittedAt: number;
-}
 
 export class BrowserInstance implements SpectroGuard {
   readonly #config: ResolvedBrowserConfig;
@@ -197,8 +85,7 @@ export class BrowserInstance implements SpectroGuard {
   #loggerProvider: LoggerProvider;
   #instrumentations: BrowserInstrumentations;
   #registeredGlobals: Array<() => void> = [];
-  #errorFingerprints = new Map<string, ErrorFingerprintState>();
-  #errorEventsEmitted = 0;
+  #errors: ErrorPipeline;
   #flushPromise: Promise<void> | undefined;
   #shutdownPromise: Promise<void> | undefined;
   readonly #logger: Logger;
@@ -246,7 +133,9 @@ export class BrowserInstance implements SpectroGuard {
       isSessionSampled: () => this.#sessionSampled,
       correlationAttributes: () => this.#correlationAttributes(),
       onErrorSpan: (span: ReadableSpan) => {
-        this.#emitSpanErrorEvent(span);
+        // ErrorPipeline is constructed after the processors; span
+        // completion cannot happen before init returns.
+        this.#errors?.captureSpan(span);
       },
     };
     const resource = resourceFromAttributes(
@@ -269,7 +158,16 @@ export class BrowserInstance implements SpectroGuard {
       processors: [new BrowserLogProcessor(hooks)],
       logRecordLimits: { attributeCountLimit: 128 },
     });
-    this.#logger = new BrowserLogger(this);
+    this.#errors = new ErrorPipeline({
+      diagnostics: this.#diagnostics,
+      redaction: this.#redaction,
+      loggerProvider: this.#loggerProvider,
+      release: config.release,
+      currentRoute: () => this.currentRoute(),
+    });
+    this.#logger = new BrowserLogger((level, message, attributes) => {
+      this.log(level, message, attributes);
+    });
     this.#instrumentations = new BrowserInstrumentations({
       config,
       isEnabled: () => this.#enabled,
@@ -297,7 +195,11 @@ export class BrowserInstance implements SpectroGuard {
     });
 
     this.#readLinkedTraceContext();
-    this.#registerGlobals();
+    this.#registeredGlobals = registerBrowserGlobals(
+      { tracerProvider: this.#tracerProvider, loggerProvider: this.#loggerProvider },
+      this.#redaction,
+      this.#warn,
+    );
     this.#record = setActiveInstance(this, buildConfigIdentity(config.identitySource), {
       diagnostics: this.#diagnostics,
       runtime: 'browser',
@@ -412,100 +314,6 @@ export class BrowserInstance implements SpectroGuard {
     } catch {
       // A malformed meta element is ignored, never fatal.
     }
-  }
-
-  #registerGlobals(): void {
-    const registered: Array<() => void> = [];
-    const register = (
-      name: string,
-      accepted: boolean,
-      disable: () => void,
-      stillOurs: () => boolean = () => true,
-    ): void => {
-      if (accepted) {
-        registered.push(() => {
-          let ours = false;
-          try {
-            ours = stillOurs();
-          } catch {
-            ours = false;
-          }
-          if (ours) {
-            disable();
-          }
-        });
-      } else {
-        this.#warn(
-          `spectro: an OpenTelemetry ${name} was already registered globally; ` +
-            `spectro's own API still works, but global ${name} telemetry will not flow through spectro`,
-        );
-      }
-    };
-    const writeDiag = (level: string) => (message: string) => {
-      try {
-        const { diagnostics: _diagnostics, ...options } = this.#redaction;
-        this.#warn(`spectro: opentelemetry ${level}: ${redactText(String(message), options)}`);
-      } catch {
-        // Diagnostics must never crash the app.
-      }
-    };
-    // Diag ownership mirrors the Node entry: spectro owns the diag
-    // logger while active and does not disable it on shutdown,
-    // because a replacement application logger cannot be detected.
-    diag.setLogger(
-      {
-        error: writeDiag('error'),
-        warn: writeDiag('warn'),
-        info: () => {},
-        debug: () => {},
-        verbose: () => {},
-      },
-      { logLevel: DiagLogLevel.WARN, suppressOverrideMessage: true },
-    );
-    const contextManager = new StackContextManager();
-    contextManager.enable();
-    register(
-      'context manager',
-      context.setGlobalContextManager(contextManager),
-      () => {
-        context.disable();
-      },
-      () =>
-        (context as unknown as { _getContextManager?: () => unknown })._getContextManager?.() ===
-        contextManager,
-    );
-    const propagator = new W3CTraceContextPropagator();
-    register(
-      'propagator',
-      propagation.setGlobalPropagator(propagator),
-      () => {
-        propagation.disable();
-      },
-      () =>
-        (
-          propagation as unknown as { _getGlobalPropagator?: () => unknown }
-        )._getGlobalPropagator?.() === propagator,
-    );
-    register(
-      'tracer',
-      trace.setGlobalTracerProvider(this.#tracerProvider),
-      () => {
-        trace.disable();
-      },
-      () =>
-        (
-          trace.getTracerProvider() as unknown as { getDelegate?: () => unknown }
-        ).getDelegate?.() === this.#tracerProvider,
-    );
-    register(
-      'logger',
-      logs.setGlobalLoggerProvider(this.#loggerProvider),
-      () => {
-        logs.disable();
-      },
-      () => logs.getLoggerProvider() === this.#loggerProvider,
-    );
-    this.#registeredGlobals = registered;
   }
 
   #onNavigation(type: NavigationType, path: string, durationMs?: number): void {
@@ -655,97 +463,7 @@ export class BrowserInstance implements SpectroGuard {
         this.#diagnostics.increment('consentDropped');
         return;
       }
-      this.#emitErrorEvent(error, attributes);
-    } catch {
-      // Telemetry never crashes the app.
-    }
-  }
-
-  #emitSpanErrorEvent(span: ReadableSpan): void {
-    const exception = span.events.find((event) => event.name === 'exception');
-    const exceptionAttributes = (exception?.attributes ?? {}) as Record<string, unknown>;
-    const name =
-      typeof exceptionAttributes['exception.type'] === 'string'
-        ? exceptionAttributes['exception.type']
-        : 'Error';
-    const message =
-      typeof exceptionAttributes['exception.message'] === 'string'
-        ? exceptionAttributes['exception.message']
-        : (span.status.message ?? `Span ${span.name} ended with error status`);
-    const stack =
-      typeof exceptionAttributes['exception.stacktrace'] === 'string'
-        ? exceptionAttributes['exception.stacktrace']
-        : undefined;
-    const synthetic: { name: string; message: string; stack?: string } = { name, message };
-    if (stack !== undefined) {
-      synthetic.stack = stack;
-    }
-    this.#diagnostics.increment('errorsCaptured');
-    const spanContext = span.spanContext();
-    this.#emitErrorEvent(synthetic, {
-      'spectro.span.name': span.name,
-      'spectro.linked_trace_id': spanContext.traceId,
-    });
-  }
-
-  /**
-   * One error pipeline (spec 7.7): fingerprint, per-session dedupe
-   * (at most one event per 10 s per fingerprint, carrying the
-   * occurrence count), and the force-keep rate cap (20 distinct
-   * fingerprints, 100 error events per session).
-   */
-  #emitErrorEvent(error: unknown, attributes?: Attributes): void {
-    const info = extractErrorInfo(error);
-    const { diagnostics: _diagnostics, ...fingerprintOptions } = this.#redaction;
-    const fingerprint = errorFingerprint(error, fingerprintOptions);
-    const now = Date.now();
-    let state = this.#errorFingerprints.get(fingerprint);
-    if (state === undefined) {
-      if (this.#errorFingerprints.size >= MAX_DISTINCT_FINGERPRINTS) {
-        this.#diagnostics.increment('errorsRateCapped');
-        return;
-      }
-      state = { count: 0, lastEmittedAt: 0 };
-      this.#errorFingerprints.set(fingerprint, state);
-    }
-    state.count += 1;
-    if (now - state.lastEmittedAt < DEDUPE_WINDOW_MILLIS && state.lastEmittedAt > 0) {
-      this.#diagnostics.increment('errorsDeduped');
-      return;
-    }
-    if (this.#errorEventsEmitted >= MAX_ERROR_EVENTS_PER_SESSION) {
-      this.#diagnostics.increment('errorsRateCapped');
-      return;
-    }
-    state.lastEmittedAt = now;
-    this.#errorEventsEmitted += 1;
-    const eventAttributes: Attributes = {
-      ...attributes,
-      'event.name': 'spectro.browser.error',
-      'error.type': info.name,
-      'exception.type': info.name,
-      'exception.message': info.message,
-      'spectro.error.fingerprint': fingerprint,
-      'spectro.error.count': state.count,
-      'url.path': this.currentRoute(),
-      [FORCE_KEEP_ATTRIBUTE]: true,
-    };
-    if (info.stack !== undefined) {
-      eventAttributes['exception.stacktrace'] = redactStackTrace(info.stack, this.#redaction);
-    }
-    if (this.#config.release !== undefined) {
-      eventAttributes['spectro.release'] = this.#config.release;
-    }
-    try {
-      const logger = this.#loggerProvider.getLogger('@auricvex/spectro', SPECTRO_VERSION);
-      logger.emit({
-        severityNumber: SEVERITY_NUMBERS.error,
-        severityText: 'ERROR',
-        body: info.message,
-        eventName: 'spectro.browser.error',
-        attributes: eventAttributes,
-        context: context.active(),
-      });
+      this.#errors.capture(error, attributes);
     } catch {
       // Telemetry never crashes the app.
     }
@@ -881,58 +599,6 @@ export class BrowserInstance implements SpectroGuard {
       transitionInstanceState(this.#record, to);
     } catch {
       // Already transitioned.
-    }
-  }
-}
-
-class BrowserLogger implements Logger {
-  readonly #instance: BrowserInstance;
-  readonly #attributes: Attributes;
-
-  constructor(instance: BrowserInstance, attributes: Attributes = {}) {
-    this.#instance = instance;
-    this.#attributes = attributes;
-  }
-
-  #emit(level: LogLevel, message: string, attributes?: Attributes): void {
-    let merged: Attributes;
-    try {
-      merged = { ...this.#attributes, ...attributes };
-    } catch {
-      merged = { ...this.#attributes };
-    }
-    this.#instance.log(level, message, merged);
-  }
-
-  trace(message: string, attributes?: Attributes): void {
-    this.#emit('trace', message, attributes);
-  }
-
-  debug(message: string, attributes?: Attributes): void {
-    this.#emit('debug', message, attributes);
-  }
-
-  info(message: string, attributes?: Attributes): void {
-    this.#emit('info', message, attributes);
-  }
-
-  warn(message: string, attributes?: Attributes): void {
-    this.#emit('warn', message, attributes);
-  }
-
-  error(message: string, attributes?: Attributes): void {
-    this.#emit('error', message, attributes);
-  }
-
-  fatal(message: string, attributes?: Attributes): void {
-    this.#emit('fatal', message, attributes);
-  }
-
-  child(attributes: Attributes): Logger {
-    try {
-      return new BrowserLogger(this.#instance, { ...this.#attributes, ...attributes });
-    } catch {
-      return new BrowserLogger(this.#instance, { ...this.#attributes });
     }
   }
 }

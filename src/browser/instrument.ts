@@ -1,8 +1,7 @@
-import { type MetricType, onCLS, onFCP, onINP, onLCP, onTTFB } from 'web-vitals';
-
 import { normalizeUrlPath } from '../core/url.js';
 import type { Attributes, LogLevel } from '../types.js';
 import { type FetchHost, FetchInstrumentation } from './fetch.js';
+import { WebVitals } from './vitals.js';
 
 /**
  * Own minimal browser instrumentations (spec 7.2, D34): navigation,
@@ -29,29 +28,6 @@ export interface InstrumentHost extends FetchHost {
   countConsentDropped: () => void;
 }
 
-interface VitalState {
-  metric: MetricType;
-  value: number;
-  emittedKey: string | undefined;
-  baseline?: number;
-}
-
-const VITAL_THRESHOLDS: Record<string, [number, number]> = {
-  CLS: [0.1, 0.25],
-  INP: [200, 500],
-  LCP: [2500, 4000],
-  FCP: [1800, 3000],
-  TTFB: [800, 1800],
-};
-
-function ratingFor(name: string, value: number): string {
-  const thresholds = VITAL_THRESHOLDS[name];
-  if (thresholds === undefined) {
-    return 'good';
-  }
-  return value <= thresholds[0] ? 'good' : value <= thresholds[1] ? 'needs-improvement' : 'poor';
-}
-
 export class BrowserInstrumentations {
   readonly #host: InstrumentHost;
   readonly #fetch: FetchInstrumentation;
@@ -64,10 +40,7 @@ export class BrowserInstrumentations {
   #wrappedReplaceState: History['replaceState'] | undefined;
   #historyActive = false;
   #lastPath: string;
-  #vitalsRegistered = false;
-  #vitals = new Map<string, VitalState>();
-  #vitalInstallPerf = 0;
-  #vitalBackfillAllowed = true;
+  readonly #vitals: WebVitals;
   #consoleOriginal: { warn: typeof console.warn; error: typeof console.error } | undefined;
   #consoleWrapped: { warn: typeof console.warn; error: typeof console.error } | undefined;
   #consoleActive = false;
@@ -79,6 +52,11 @@ export class BrowserInstrumentations {
   constructor(host: InstrumentHost) {
     this.#host = host;
     this.#fetch = new FetchInstrumentation(host);
+    this.#vitals = new WebVitals({
+      isActive: () => this.#installed && host.isEnabled(),
+      emitEvent: host.emitEvent,
+      countConsentDropped: host.countConsentDropped,
+    });
     this.#lastPath = normalizeUrlPath(window.location.pathname);
   }
 
@@ -139,7 +117,7 @@ export class BrowserInstrumentations {
       this.#installNavigation(initial);
     }
     if (config.webVitals) {
-      this.#installVitals(initial);
+      this.#vitals.install(initial);
     }
     if (config.userActions) {
       this.#listen(document, 'click', (event) => {
@@ -240,7 +218,7 @@ export class BrowserInstrumentations {
 
   /** Emit pending final vitals/resource aggregates into the queue. */
   collectFinal(): void {
-    this.#emitPendingVitals();
+    this.#vitals.emitPending();
     this.#emitResourceAggregates();
   }
 
@@ -328,106 +306,13 @@ export class BrowserInstrumentations {
     }
     this.#lastPath = path;
     // Pending vitals belong to the page being left.
-    this.#emitPendingVitals();
+    this.#vitals.emitPending();
     this.#host.onNavigation(type, path, Math.max(0, performance.now() - startedPerf));
   }
 
   #emitNavigation(type: NavigationType): void {
     this.#lastPath = normalizeUrlPath(window.location.pathname);
     this.#host.onNavigation(type, this.#lastPath);
-  }
-
-  // ---- web vitals -------------------------------------------------
-
-  #installVitals(initial: boolean): void {
-    this.#vitalInstallPerf = performance.now();
-    this.#vitalBackfillAllowed = initial;
-    if (this.#vitalsRegistered) {
-      return;
-    }
-    this.#vitalsRegistered = true;
-    const report = (metric: MetricType): void => {
-      this.#onVital(metric);
-    };
-    try {
-      onCLS(report, { reportAllChanges: true });
-      onINP(report, { reportAllChanges: true });
-      onLCP(report, { reportAllChanges: true });
-      onFCP(report);
-      onTTFB(report);
-    } catch {
-      // A browser without the underlying APIs simply has no vitals.
-    }
-  }
-
-  #onVital(metric: MetricType): void {
-    if (!this.#installed || !this.#host.isEnabled()) {
-      return;
-    }
-    try {
-      const entries = metric.entries ?? [];
-      const allBeforeInstall =
-        entries.length > 0 && entries.every((entry) => entry.startTime < this.#vitalInstallPerf);
-      let value = metric.value;
-      const existing = this.#vitals.get(metric.name);
-      if (!this.#vitalBackfillAllowed && allBeforeInstall) {
-        // Buffered pre-consent data is discarded, not backfilled
-        // (7.4). For cumulative CLS/INP the pre-grant value becomes
-        // the baseline subtracted from later reports.
-        if (metric.name === 'CLS' || metric.name === 'INP') {
-          this.#vitals.set(metric.name, {
-            metric,
-            value: 0,
-            emittedKey: existing?.emittedKey,
-            baseline: metric.value,
-          });
-        } else {
-          this.#host.countConsentDropped();
-        }
-        return;
-      }
-      const baseline = existing?.baseline;
-      if (baseline !== undefined && metric.name === 'CLS') {
-        value = Math.max(0, metric.value - baseline);
-      } else if (baseline !== undefined && metric.name === 'INP' && metric.value <= baseline) {
-        return;
-      }
-      this.#vitals.set(metric.name, {
-        metric,
-        value,
-        emittedKey: existing?.emittedKey,
-        ...(baseline === undefined ? {} : { baseline }),
-      });
-      if (metric.name === 'FCP' || metric.name === 'TTFB') {
-        this.#emitVital(metric.name);
-      }
-    } catch {
-      // Vitals never break the application.
-    }
-  }
-
-  #emitPendingVitals(): void {
-    for (const name of [...this.#vitals.keys()]) {
-      this.#emitVital(name);
-    }
-  }
-
-  #emitVital(name: string): void {
-    const state = this.#vitals.get(name);
-    if (state === undefined || !this.#installed || !this.#host.isEnabled()) {
-      return;
-    }
-    const key = `${state.metric.id}:${state.value}`;
-    if (state.emittedKey === key) {
-      return;
-    }
-    state.emittedKey = key;
-    this.#host.emitEvent('spectro.browser.web_vital', {
-      'spectro.web_vital.name': name,
-      'spectro.web_vital.value': state.value,
-      'spectro.web_vital.rating': ratingFor(name, state.value),
-      'url.path': normalizeUrlPath(window.location.pathname),
-    });
   }
 
   // ---- user actions -----------------------------------------------
