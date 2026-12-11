@@ -54,10 +54,18 @@ describe('node/lifecycle', () => {
     upstream = await startFakeUpstream();
     init({ serviceName: 'example-service', endpoint: upstream.url, shutdownSignals: false });
     expect(() =>
-      init({ serviceName: 'other-service', endpoint: upstream?.url, shutdownSignals: false }),
+      init({
+        serviceName: 'other-service',
+        endpoint: upstream?.url ?? 'http://127.0.0.1:9',
+        shutdownSignals: false,
+      }),
     ).toThrow(SpectroConfigError);
     expect(() =>
-      init({ serviceName: 'other-service', endpoint: upstream?.url, shutdownSignals: false }),
+      init({
+        serviceName: 'other-service',
+        endpoint: upstream?.url ?? 'http://127.0.0.1:9',
+        shutdownSignals: false,
+      }),
     ).toThrow(/serviceName/);
     expect(() =>
       init({
@@ -256,10 +264,18 @@ describe('node/env-precedence', () => {
 
     process.env['OTEL_EXPORTER_OTLP_HEADERS'] = 'not-a-pair-secret-value';
     expect(() =>
-      init({ serviceName: 'example-service', endpoint: upstream?.url, shutdownSignals: false }),
+      init({
+        serviceName: 'example-service',
+        endpoint: upstream?.url ?? 'http://127.0.0.1:9',
+        shutdownSignals: false,
+      }),
     ).toThrow(/OTEL_EXPORTER_OTLP_HEADERS/);
     try {
-      init({ serviceName: 'example-service', endpoint: upstream?.url, shutdownSignals: false });
+      init({
+        serviceName: 'example-service',
+        endpoint: upstream?.url ?? 'http://127.0.0.1:9',
+        shutdownSignals: false,
+      });
     } catch (error) {
       expect(String(error)).not.toContain('not-a-pair-secret-value');
     }
