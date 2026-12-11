@@ -16,9 +16,11 @@ named in this repository.
 - `test/` holds the Vitest suites. `scripts/` holds package checks
   run in CI.
 
-The package version is `0.0.0` until the first release: the first
-changeset (minor) takes it to `0.1.0`. Publishing uses npm trusted
-publishing (OIDC) with provenance; there is no long-lived npm token.
+The package version is `0.0.0` until the first release, planned as
+`0.1.0`. Nothing has been published to npm yet, and Phase 4 (docs and
+release) is not done. Publishing uses npm Trusted Publishing (OIDC)
+with provenance; there is no long-lived npm token. See "Releases"
+below.
 
 ## Toolchain
 
@@ -33,7 +35,8 @@ publishing (OIDC) with provenance; there is no long-lived npm token.
   `corepack enable`, then `pnpm install`.
 - TypeScript strict mode (`strict`, `noUncheckedIndexedAccess`,
   `exactOptionalPropertyTypes`), target ES2022, ESM only.
-- Vitest for tests, changesets for versioning.
+- Vitest for tests; `CHANGELOG.md` plus git tags for versioning
+  (see "Releases").
 
 ### Lint and format: Biome
 
@@ -79,9 +82,12 @@ pnpm check:licenses
 pnpm audit
 ```
 
-CI runs check, test (Node 22.15.0 and 24.24.0), package (including a
-clean-consumer install on Node 22.15.0), and audit workflows on every
-push and pull request. A red CI stops the next batch of work.
+CI (`.github/workflows/ci.yml`) runs check and test on Node 22.15.0
+and 24.24.0, the package gate, and a clean-consumer install of the
+built tarball on Node 22.15.0, on every push and pull request; the
+e2e workflow runs the SvelteKit examples in Chromium, Firefox, and
+WebKit, and the dependency audit runs weekly. A red CI stops the next
+batch of work.
 
 ## Dependency notes
 
@@ -100,9 +106,33 @@ push and pull request. A red CI stops the next batch of work.
 - No dependency may be added to the browser entry without a
   bundle-size report (budget: 50 KB gzip for the browser entry).
 
-## Changesets
+## Changelog
 
-User-visible changes need a changeset: `pnpm changeset`. Pre-1.0,
-minor versions may break API and changesets document every break;
-patch versions never break. Privacy defaults are treated as stable:
-weakening one is a breaking change at any version.
+Every user-visible change gets an entry under `[Unreleased]` in
+`CHANGELOG.md` in the same pull request. Pre-1.0, minor versions may
+break API and the changelog documents every break; patch versions
+never break. Privacy defaults are treated as stable: weakening one is
+a breaking change at any version.
+
+## Releases
+
+Maintainer-only, by changelog and tag. Bump `version` in
+`package.json`, move the `[Unreleased]` entries under a dated
+`## [X.Y.Z]` heading in the same pull request, merge, then push the
+`vX.Y.Z` tag. The release workflow re-runs the full gate, publishes
+to npm via Trusted Publishing (OIDC, with provenance; no npm token),
+and creates the GitHub Release from that changelog section. Manual
+dispatch of the release workflow is a dry-run rehearsal only and
+never publishes.
+
+The first-ever publish is the exception, because npm Trusted
+Publishing can only be configured on a package that already exists.
+It is a one-time, maintainer-manual step: dispatch `bootstrap.yml`
+with a short-lived npm token stored only as the temporary
+`NPM_BOOTSTRAP_TOKEN` repository secret (never as a workflow input),
+which publishes the `0.0.0` placeholder under the `bootstrap` dist
+tag. Immediately afterwards, configure the Trusted Publisher for
+`@auricvex/spectro` on npmjs.com, delete the secret, and revoke the
+token. Every later release goes through the tag flow above. Until
+that bootstrap and the first tag happen, spectro remains
+pre-release: Phase 4 is not done and nothing is on npm.
