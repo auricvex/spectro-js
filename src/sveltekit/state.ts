@@ -1,5 +1,6 @@
 import { context, TraceFlags, trace } from '@opentelemetry/api';
 
+import { markDroppedTrace } from '../core/dropped-traces.js';
 import { getInstanceState } from '../core/lifecycle.js';
 import {
   getNodeInstanceInternals,
@@ -194,5 +195,39 @@ export function correlationId(): string {
       hex += Math.floor(Math.random() * 16).toString(16);
     }
     return hex;
+  }
+}
+
+/**
+ * Stamp the native root and active spans as never-export
+ * (`spectro.relay` / `spectro.prerender`) and mark the whole
+ * trace dropped, before relay delegation or prerender
+ * pass-through. The sampler already drops the root when its
+ * relay-prefixed `http.url` is visible at creation; the stamp
+ * plus trace mark cover sequenced/load/auth children and
+ * non-parent-based sampler modes that would otherwise
+ * resurrect them. Best-effort: a throwing span must never
+ * break the request.
+ */
+export function stampDroppedSpans(
+  event: SpectroRequestEvent | undefined,
+  attribute: 'spectro.relay' | 'spectro.prerender',
+): void {
+  const spans = [rootSpan(event), activeSpan()];
+  const seen = new Set<SpectroSpanLike>();
+  for (const span of spans) {
+    if (span === undefined || seen.has(span)) {
+      continue;
+    }
+    seen.add(span);
+    try {
+      span.setAttribute(attribute, true);
+    } catch {
+      // Decoration only; the trace mark below still applies.
+    }
+    const spanContext = validSpanContext(span);
+    if (spanContext !== undefined) {
+      markDroppedTrace(spanContext.traceId);
+    }
   }
 }

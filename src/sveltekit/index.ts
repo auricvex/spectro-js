@@ -35,6 +35,7 @@ import {
   rootSpan,
   routePattern,
   serverState,
+  stampDroppedSpans,
   traceparentOf,
   validSpanContext,
   warnOnce,
@@ -60,16 +61,23 @@ export type {
 
 const propagator = new W3CTraceContextPropagator();
 
+/**
+ * Raw request pathname (base included), the only pathname
+ * relay interception keys on. `event.url.pathname` is not
+ * used: SvelteKit strips data-request (`__data.json`) and
+ * remote-function markers from `event.url`, so a diverted
+ * request could carry a relay-looking `event.url` while its
+ * real path is elsewhere (and vice versa). `event.url` is
+ * trusted for its origin only.
+ */
 function pathnameOf(event: SpectroRequestEvent): string {
   try {
-    if (typeof event.url?.pathname === 'string') {
-      return event.url.pathname;
-    }
+    return new URL(event.request.url).pathname;
   } catch {
-    // Fall through to the request URL.
+    // Fall through to the event URL for malformed requests.
   }
   try {
-    return new URL(event.request.url).pathname;
+    return typeof event.url?.pathname === 'string' ? event.url.pathname : '';
   } catch {
     return '';
   }
@@ -122,6 +130,7 @@ export async function handle(input: SpectroHandleInput): Promise<Response> {
       );
     }
     if (isDefaultRelayPath(pathname)) {
+      stampDroppedSpans(event, 'spectro.relay');
       return relayUnavailableResponse();
     }
     return resolve(event);
@@ -129,10 +138,14 @@ export async function handle(input: SpectroHandleInput): Promise<Response> {
 
   const signal = relaySignal(pathname, state.relayPath, state.basePath);
   if (signal !== undefined) {
-    // Relay requests: no RED metrics, no enrichment, and an
-    // unsampled context so native/auth-callback spans for
-    // telemetry traffic stay out of the export. Interception
-    // wins over application routes and hooks (spec 10.3).
+    // Relay requests: no RED metrics, no enrichment. Stamp the
+    // native root/active spans and mark the trace dropped
+    // before delegation, so no native, sequenced, load, or
+    // auth-callback span for telemetry traffic exports under
+    // any sampler mode; the unsampled context below is the
+    // second layer. Interception wins over application routes
+    // and hooks (spec 10.3).
+    stampDroppedSpans(event, 'spectro.relay');
     const existing = validSpanContext(rootSpan(event) ?? activeSpan());
     const unsampled =
       existing === undefined

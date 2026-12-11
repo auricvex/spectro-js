@@ -36,6 +36,12 @@ export interface SpectroRequestEvent {
    * be active inside a sequenced handle (spec section 10.3).
    */
   tracing?: { root?: SpectroSpanLike | null } | null;
+  /** Kit data request: event.url is stripped of the data suffix. */
+  isDataRequest?: boolean;
+  /** Kit remote-function request: event.url is the page URL. */
+  isRemoteRequest?: boolean;
+  /** Same-origin server sub-request (event.fetch). */
+  isSubRequest?: boolean;
 }
 
 /** Options spectro passes through `resolve` (spec section 10.5). */

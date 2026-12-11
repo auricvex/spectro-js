@@ -2,6 +2,7 @@ import { context, SpanKind, SpanStatusCode, trace } from '@opentelemetry/api';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { init, type NodeConfig } from '../../src/node/index.js';
+import { isRelayPrefixedSpan } from '../../src/node/processors.js';
 import { handle, type SpectroRequestEvent } from '../../src/sveltekit/index.js';
 import {
   type FakeUpstream,
@@ -176,6 +177,37 @@ describe('sveltekit/base-path', () => {
     expect(warnings[0]).toContain("'/appbase'");
   });
 
+  it('base mismatch warn-once cannot be flooded by varying the prefix', async () => {
+    await initWithUpstream({ sveltekit: { allowAnonymousRelay: true } });
+    // Two different attacker-chosen prefixes: still one warning,
+    // because the warn-once key holds configuration values only.
+    for (const prefix of ['/first-base', '/second-base']) {
+      const response = await handle({
+        event: relayEvent(`${prefix}/__spectro/v1/logs`),
+        resolve: async () => new Response('not found', { status: 404 }),
+      });
+      expect(response.status).toBe(404);
+      await response.text();
+    }
+    const warnings = stderr.filter((line) => line.includes('basePath'));
+    expect(warnings).toHaveLength(1);
+  });
+
+  it('base mismatch warning truncates a long attacker prefix', async () => {
+    await initWithUpstream({ sveltekit: { allowAnonymousRelay: true } });
+    const longPrefix = `/${'a'.repeat(200)}`;
+    const response = await handle({
+      event: relayEvent(`${longPrefix}/__spectro/v1/logs`),
+      resolve: async () => new Response('not found', { status: 404 }),
+    });
+    expect(response.status).toBe(404);
+    await response.text();
+    const warnings = stderr.filter((line) => line.includes('basePath'));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).not.toContain(longPrefix);
+    expect((warnings[0] as string).length).toBeLessThan(400);
+  });
+
   it('custom relayPath intercepts there and not at the default', async () => {
     await initWithUpstream({
       sveltekit: { relayPath: '/telemetry', allowAnonymousRelay: true },
@@ -245,8 +277,8 @@ describe('sveltekit/route-shadowing', () => {
   });
 });
 
-describe('sveltekit/relay-per-origin-cache', () => {
-  it('limiter and diagnostics state survive per origin; origins are separate', async () => {
+describe('sveltekit/relay-shared-limiter', () => {
+  it('limiter state is shared across origins, keyed by client address', async () => {
     const guard = await initWithUpstream({
       sveltekit: {
         allowAnonymousRelay: true,
@@ -264,15 +296,25 @@ describe('sveltekit/relay-per-origin-cache', () => {
     // limiter remembers the first request.
     const second = await handle({ event: relayEvent('/__spectro/v1/logs'), resolve });
     expect(second.status).toBe(429);
-    // A different origin gets its own handler and buckets.
+    // A different origin from the same client address shares the
+    // limiter buckets: origin churn cannot reset the budget.
     const other = await handle({
       event: relayEvent('/__spectro/v1/logs', { origin: 'https://other.example.com' }),
       resolve,
     });
-    expect(other.status).toBe(202);
+    expect(other.status).toBe(429);
+    // A different client address has its own bucket.
+    const otherClient = await handle({
+      event: relayEvent('/__spectro/v1/logs', {
+        origin: 'https://other.example.com',
+        clientAddress: '203.0.113.99',
+      }),
+      resolve,
+    });
+    expect(otherClient.status).toBe(202);
     const diagnostics = guard.diagnostics();
-    expect(diagnostics.relayRequests).toBe(3);
-    expect(diagnostics.relayRateLimited).toBe(1);
+    expect(diagnostics.relayRequests).toBe(4);
+    expect(diagnostics.relayRateLimited).toBe(2);
     // Relay traffic produces no RED metrics.
     await guard.flush();
     const duration = (upstream?.captured().metrics ?? []).filter(
@@ -363,14 +405,23 @@ describe('sveltekit/relay-auth-and-upstream', () => {
   it('native relay spans are dropped by sampler/processor, no error log', async () => {
     const guard = await initWithUpstream({ sveltekit: { allowAnonymousRelay: true } });
     const tracer = guard.otel.tracer();
-    const root = tracer.startSpan('POST /__spectro/v1/logs', {
+    // Kit-realistic root attributes: no route matched the
+    // reserved prefix, so http.route is 'unknown' and the
+    // concrete relay path appears only inside http.url.
+    const root = tracer.startSpan('sveltekit.handle.root', {
       kind: SpanKind.SERVER,
-      attributes: { 'http.route': '/__spectro/v1/logs', 'http.request.method': 'POST' },
+      attributes: {
+        'http.route': 'unknown',
+        'http.method': 'POST',
+        'http.url': 'https://example.com/__spectro/v1/logs',
+        'sveltekit.is_data_request': false,
+        'sveltekit.is_sub_request': false,
+      },
     });
     // The sampler sampled the relay root out.
     expect(root.spanContext().traceFlags & 1).toBe(0);
     const sequenced = tracer.startSpan(
-      'sveltekit.handle.sequenced.0',
+      'sveltekit.handle.sequenced.handle',
       {},
       trace.setSpan(context.active(), root),
     );
@@ -407,9 +458,9 @@ describe('sveltekit/relay-auth-and-upstream', () => {
   });
 });
 
-describe('sveltekit/relay-cache-bounds-and-failures', () => {
-  it('cache is LRU-bounded: the 17th origin evicts the first', async () => {
-    await initWithUpstream({
+describe('sveltekit/relay-churn-and-failures', () => {
+  it('origin churn cannot reset the limiter: 32 origins, real origin still 429', async () => {
+    const guard = await initWithUpstream({
       sveltekit: {
         allowAnonymousRelay: true,
         relayLimits: {
@@ -420,28 +471,26 @@ describe('sveltekit/relay-cache-bounds-and-failures', () => {
       },
     });
     const resolve = async (): Promise<Response> => new Response('app route');
-    for (let index = 0; index < 17; index += 1) {
+    const first = await handle({ event: relayEvent('/__spectro/v1/logs'), resolve });
+    expect(first.status).toBe(202);
+    // Churn 32 spoofed origins from other addresses. With a
+    // per-origin handler cache this evicted the real origin's
+    // handler and reset its buckets; the shared handler's
+    // limiter state survives regardless of origin churn.
+    for (let index = 0; index < 32; index += 1) {
       const response = await handle({
         event: relayEvent('/__spectro/v1/logs', {
           origin: `https://host-${index}.example.com`,
+          clientAddress: `198.51.100.${index + 1}`,
         }),
         resolve,
       });
       expect(response.status).toBe(202);
     }
-    // host-0 was evicted, so its limiter bucket is fresh again
-    // instead of answering 429 from the retained handler.
-    const again = await handle({
-      event: relayEvent('/__spectro/v1/logs', { origin: 'https://host-0.example.com' }),
-      resolve,
-    });
-    expect(again.status).toBe(202);
-    // The most recent origin is still cached and limited.
-    const recent = await handle({
-      event: relayEvent('/__spectro/v1/logs', { origin: 'https://host-16.example.com' }),
-      resolve,
-    });
-    expect(recent.status).toBe(429);
+    const again = await handle({ event: relayEvent('/__spectro/v1/logs'), resolve });
+    expect(again.status).toBe(429);
+    expect(guard.diagnostics().relayRequests).toBe(34);
+    expect(guard.diagnostics().relayRateLimited).toBe(1);
   });
 
   it('concurrent relay requests merge diagnostics exactly once each', async () => {
@@ -533,5 +582,157 @@ describe('sveltekit/relay-cache-bounds-and-failures', () => {
     };
     const ok = await handle({ event, resolve });
     expect(ok.status).toBe(202);
+  });
+});
+
+describe('sveltekit/relay-span-drop', () => {
+  it('isRelayPrefixedSpan parses http.url/url.full pathnames, lookalikes pass', () => {
+    const prefixes = ['/__spectro', '/base/__spectro'];
+    expect(
+      isRelayPrefixedSpan(
+        { 'http.route': 'unknown', 'http.url': 'https://example.com/__spectro/v1/logs' },
+        prefixes,
+      ),
+    ).toBe(true);
+    expect(
+      isRelayPrefixedSpan(
+        { 'url.full': 'https://example.com/base/__spectro/v1/traces?x=1' },
+        prefixes,
+      ),
+    ).toBe(true);
+    expect(
+      isRelayPrefixedSpan(
+        { 'http.route': 'unknown', 'http.url': 'https://example.com/__spectro-admin' },
+        prefixes,
+      ),
+    ).toBe(false);
+    expect(isRelayPrefixedSpan({ 'http.url': 'not a url' }, prefixes)).toBe(false);
+    expect(isRelayPrefixedSpan({ 'http.route': '/users/[id]' }, prefixes)).toBe(false);
+  });
+
+  it('sampler-mode matrix: no relay span exports under any mode', async () => {
+    for (const mode of ['parentbased_always_on', 'always_on', 'traceidratio'] as const) {
+      process.env['OTEL_TRACES_SAMPLER'] = mode;
+      process.env['OTEL_TRACES_SAMPLER_ARG'] = '1';
+      const guard = await initWithUpstream({ sveltekit: { allowAnonymousRelay: true } });
+      const tracer = guard.otel.tracer();
+      const root = tracer.startSpan('sveltekit.handle.root', {
+        kind: SpanKind.SERVER,
+        attributes: {
+          'http.route': 'unknown',
+          'http.method': 'POST',
+          'http.url': 'https://example.com/__spectro/v1/logs',
+        },
+      });
+      const sequenced = tracer.startSpan(
+        'sveltekit.handle.sequenced.handle',
+        {},
+        trace.setSpan(context.active(), root),
+      );
+      const response = await context.with(trace.setSpan(context.active(), sequenced), () =>
+        handle({
+          event: relayEvent('/__spectro/v1/logs', { root }),
+          resolve: async () => new Response('app route'),
+        }),
+      );
+      expect(response.status).toBe(202);
+      // A child created after delegation (load/auth-callback
+      // shape) in the same trace must not resurrect either.
+      const child = tracer.startSpan(
+        'example.auth_callback',
+        {},
+        trace.setSpan(context.active(), sequenced),
+      );
+      child.end();
+      sequenced.end();
+      root.end();
+      await guard.flush();
+      const captured = upstream?.captured();
+      expect(captured?.spans, `mode ${mode}`).toHaveLength(0);
+      expect((captured?.logs ?? []).filter((log) => log.level === 'error')).toHaveLength(0);
+      await resetSpectroForTests();
+      await upstream?.close();
+      upstream = undefined;
+      delete process.env['OTEL_TRACES_SAMPLER'];
+      delete process.env['OTEL_TRACES_SAMPLER_ARG'];
+    }
+  });
+
+  it('stamp drops relay spans even when attributes reveal nothing', async () => {
+    const guard = await initWithUpstream({
+      sveltekit: {
+        relayAuth: async () => {
+          // Auth-callback span created during delegation, after
+          // the handle stamped the trace.
+          const span = guard.otel.tracer().startSpan('example.relay_auth');
+          span.end();
+          return { subjectId: 'user-1' };
+        },
+      },
+    });
+    const tracer = guard.otel.tracer();
+    const root = tracer.startSpan('sveltekit.handle.root', {
+      kind: SpanKind.SERVER,
+      attributes: { 'http.route': 'unknown', 'http.method': 'POST' },
+    });
+    expect(root.spanContext().traceFlags & 1).toBe(1);
+    const response = await context.with(trace.setSpan(context.active(), root), () =>
+      handle({
+        event: relayEvent('/__spectro/v1/logs', { root }),
+        resolve: async () => new Response('app route'),
+      }),
+    );
+    expect(response.status).toBe(202);
+    root.end();
+    await guard.flush();
+    expect(upstream?.captured().spans).toHaveLength(0);
+  });
+});
+
+describe('sveltekit/interception-pathname', () => {
+  it('data-request and remote diversions are not intercepted', async () => {
+    await initWithUpstream({ sveltekit: { allowAnonymousRelay: true } });
+    let appCalls = 0;
+    const resolve = async (): Promise<Response> => {
+      appCalls += 1;
+      return new Response('app route');
+    };
+    // Remote-function request: event.url is the page URL (here
+    // relay-shaped), the real request path is the remote
+    // endpoint. Interception keys on the request pathname.
+    const remote = relayEvent('/_app/remote/example/query', { method: 'POST' });
+    remote.url = new URL('https://example.com/__spectro/v1/logs');
+    remote.isRemoteRequest = true;
+    const remoteResponse = await handle({ event: remote, resolve });
+    expect(remoteResponse.status).toBe(200);
+    await remoteResponse.text();
+    // Data request for a page whose stripped event.url is
+    // relay-shaped; the real path carries the data suffix.
+    const data = relayEvent('/__spectro/v1/logs/__data.json', { method: 'GET' });
+    data.url = new URL('https://example.com/__spectro/v1/logs');
+    data.isDataRequest = true;
+    const dataResponse = await handle({ event: data, resolve });
+    expect(dataResponse.status).toBe(200);
+    await dataResponse.text();
+    expect(appCalls).toBe(2);
+  });
+
+  it('relay signal follows the request pathname when event.url differs', async () => {
+    await initWithUpstream({ sveltekit: { allowAnonymousRelay: true } });
+    const event = relayEvent('/__spectro/v1/logs');
+    event.url = new URL('https://example.com/some/page');
+    let appCalls = 0;
+    const response = await handle({
+      event,
+      resolve: async () => {
+        appCalls += 1;
+        return new Response('app route');
+      },
+    });
+    // Intercepted as logs (the request path), even though
+    // event.url points at a page; origin still comes from
+    // event.url, and the Origin header matches it.
+    expect(response.status).toBe(202);
+    expect(appCalls).toBe(0);
   });
 });

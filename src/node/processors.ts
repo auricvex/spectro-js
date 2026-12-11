@@ -19,6 +19,7 @@ import {
 
 import { cleanAttributes } from '../core/attributes.js';
 import type { DiagnosticsStore } from '../core/diagnostics.js';
+import { isDroppedTrace, markDroppedTrace } from '../core/dropped-traces.js';
 import { type RedactionOptions, redactText } from '../core/redaction.js';
 import { evaluateSampling, type SamplerMode } from '../core/sampling.js';
 import type { Attributes, SamplingRule } from '../types.js';
@@ -53,6 +54,13 @@ export interface SamplerAdapterOptions {
  * traffic. `http.route` is the base-stripped pattern; `url.path`
  * and `http.target` include any configured base, which is why
  * both prefix forms are checked against every attribute.
+ *
+ * SvelteKit's native root span carries `http.route: 'unknown'`
+ * for relay requests (no route matched the reserved prefix) and
+ * the concrete path only inside `http.url` — there is no
+ * `url.path`. The full-URL attributes (`http.url`, `url.full`)
+ * are therefore parsed and their pathname checked too; without
+ * that, the root span leaks as an application trace.
  */
 export function isRelayPrefixedSpan(
   attributes: Record<string, unknown>,
@@ -73,7 +81,35 @@ export function isRelayPrefixedSpan(
       }
     }
   }
+  for (const key of ['http.url', 'url.full'] as const) {
+    const value = attributes[key];
+    if (typeof value !== 'string') {
+      continue;
+    }
+    let path: string;
+    try {
+      path = new URL(value).pathname;
+    } catch {
+      continue;
+    }
+    for (const prefix of prefixes) {
+      if (path === prefix || path.startsWith(`${prefix}/`)) {
+        return true;
+      }
+    }
+  }
   return false;
+}
+
+/**
+ * True when spectro's SvelteKit `handle` stamped the span as
+ * relay or prerender traffic. The stamp covers spans whose
+ * attributes do not reveal the relay path (sequenced/load/auth
+ * children) and every sampler mode: the processor drops stamped
+ * spans even when a non-parent-based sampler sampled them.
+ */
+export function isDroppedStampedSpan(attributes: Record<string, unknown>): boolean {
+  return attributes['spectro.relay'] === true || attributes['spectro.prerender'] === true;
 }
 
 /**
@@ -99,15 +135,27 @@ export class SpectroSampler implements Sampler {
   ): SamplingResult {
     const { diagnostics } = this.#options;
     diagnostics.increment('spansStarted');
+    const parentSpanForDrop = trace.getSpan(parentContext);
+    const parentAttributes = (
+      parentSpanForDrop as { attributes?: Record<string, unknown> } | undefined
+    )?.attributes;
     if (
-      isRelayPrefixedSpan(attributes as Record<string, unknown>, this.#options.relayPathPrefixes)
+      isDroppedStampedSpan(attributes as Record<string, unknown>) ||
+      isRelayPrefixedSpan(attributes as Record<string, unknown>, this.#options.relayPathPrefixes) ||
+      isDroppedTrace(traceId) ||
+      (parentAttributes !== undefined &&
+        (isDroppedStampedSpan(parentAttributes) ||
+          isRelayPrefixedSpan(parentAttributes, this.#options.relayPathPrefixes)))
     ) {
-      // Relay traffic is telemetry, not application traffic: the
-      // native root span is sampled out here so its sequenced and
-      // load children inherit the unsampled parent and the whole
-      // trace stays out of the export (spec 10.3). Counted once,
-      // here; the processor recognises the same prefix and does
-      // not count or error-log it again.
+      // Relay/prerender traffic is not application traffic: the
+      // native root span is sampled out here and the whole trace
+      // is marked dropped, so sequenced/load/auth children stay
+      // out of the export even under a non-parent-based sampler
+      // (`always_on`, `traceidratio`) that ignores the unsampled
+      // parent (spec 10.3). Counted once, here; the processor
+      // recognises the same marks and does not count or
+      // error-log the span again.
+      markDroppedTrace(traceId);
       diagnostics.increment('spansSampledOut');
       return { decision: SamplingDecision.NOT_RECORD };
     }
@@ -196,17 +244,21 @@ export class SpectroSpanProcessor implements SpanProcessor {
     const { diagnostics } = this.#options;
     try {
       if (
+        isDroppedStampedSpan(span.attributes as Record<string, unknown>) ||
         isRelayPrefixedSpan(
           span.attributes as Record<string, unknown>,
           this.#options.relayPathPrefixes,
-        )
+        ) ||
+        isDroppedTrace(span.spanContext().traceId)
       ) {
-        // Relay-prefixed native span (spec 10.3): never exported,
-        // never error-logged. The sampler already counted it in
-        // spansSampledOut when the prefix was visible at span
-        // start; a sampled span here means the prefix only became
-        // visible late, so count the drop now — exactly once
-        // either way.
+        // Relay/prerender span (spec 10.3): never exported, never
+        // error-logged. Mark the trace so children ending later
+        // drop too, whatever the sampler decided. The sampler
+        // already counted the span in spansSampledOut when the
+        // mark was visible at span start; a sampled span here
+        // means it only became visible late (the handle stamp),
+        // so count the drop now — exactly once either way.
+        markDroppedTrace(span.spanContext().traceId);
         if ((span.spanContext().traceFlags & TraceFlags.SAMPLED) !== 0) {
           diagnostics.increment('spansSampledOut');
         }

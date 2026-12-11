@@ -1,24 +1,31 @@
-import { createRelayHandler, type RelayHandler } from '../relay/index.js';
+import { createRelayHandlerInternal, type InternalRelayHandler } from '../relay/handler.js';
 import type { Diagnostics } from '../types.js';
 import { type ServerState, warnOnce } from './state.js';
 import type { SpectroRequestEvent } from './types.js';
 
 /**
  * Relay interception for the SvelteKit `handle` (spec sections
- * 8.2, 10.3; D47): exact-path matching after stripping the
- * configured base path, one relay handler cached per origin so
- * rate-limiter and diagnostics state survive across requests,
- * and relay counters merged into the guard's diagnostics
- * (section 4.6). The standalone handler takes a fixed
- * `trustedOrigin`; here it is derived per request from
- * `event.url.origin`, which is why the cache exists at all.
+ * 8.2, 10.3; D47): exact-path matching on the request pathname
+ * after stripping the configured base path, and relay counters
+ * merged into the guard's diagnostics (section 4.6).
+ *
+ * One relay handler per upstream base — never per origin. The
+ * standalone handler takes a fixed `trustedOrigin`; here the
+ * trusted origin (from `event.url.origin`) and the client
+ * address are supplied per request to the internal handler
+ * variant. Rate-limiter buckets and diagnostics therefore live
+ * in exactly one handler: a client churning spoofed Host/origin
+ * values cannot reset its rate-limit budget by evicting
+ * per-origin handlers from a cache, and the cache key space is
+ * config-derived (at most one entry per signal), not
+ * attacker-controlled.
  */
 
 /**
- * Cache bound. Origins come from the request Host, which a client
- * can spoof behind some adapters, so the cache is LRU-bounded:
- * an evicted origin simply gets a fresh handler (fresh limiter
- * buckets; diagnostics were already merged per request).
+ * Cache bound. Keys are upstream bases from configuration (one
+ * shared base, or one per signal when endpoints diverge), so
+ * this bound is never approached in practice; it exists so the
+ * structure stays bounded by construction.
  */
 const MAX_CACHED_HANDLERS = 16;
 
@@ -27,11 +34,9 @@ const CACHE_KEY = Symbol.for('@auricvex/spectro/sveltekit-relay-cache');
 type RelaySignal = 'traces' | 'logs';
 
 interface CacheEntry {
-  handler: RelayHandler;
+  handler: InternalRelayHandler;
   /** Last handler diagnostics snapshot merged into the guard. */
   merged: Diagnostics;
-  /** Client addresses by request, read by the handler closure. */
-  addresses: WeakMap<Request, string | null>;
   /** lastExportError value this entry last pushed to the guard. */
   pushedExportError?: string | undefined;
 }
@@ -60,10 +65,15 @@ export function stripBasePath(pathname: string, basePath: string | undefined): s
 }
 
 /**
- * The relay signal for a pathname, exact match only: no
+ * The relay signal for a request pathname, exact match only: no
  * trailing-slash variants, no prefix matches. Interception wins
  * over application routes, so the reserved prefix must be exact
- * (spec 10.3, route shadowing).
+ * (spec 10.3, route shadowing). The pathname is the raw request
+ * pathname (base included, then stripped here), never
+ * `event.url.pathname`: SvelteKit strips data-request and
+ * remote-function markers from `event.url`, so keying on it
+ * would intercept diverted requests whose real path is
+ * elsewhere, and miss nothing the client actually sent.
  */
 export function relaySignal(
   pathname: string,
@@ -71,7 +81,7 @@ export function relaySignal(
   basePath: string | undefined,
 ): RelaySignal | undefined {
   // With a base configured, only paths under the base intercept:
-  // SvelteKit request pathnames include the base, and the browser
+  // request pathnames include the base, and the browser
   // client's relayPath must include it too. A bare relay path in a
   // base deployment is a misconfigured client, warned about in
   // warnOnBaseMismatch, not silently intercepted.
@@ -93,6 +103,12 @@ export function relaySignal(
  * an unconfigured (or differently configured) base: interception
  * misses and the application route runs, which otherwise fails
  * as silent browser-export 404s (spec 10.3).
+ *
+ * The warn-once key contains only configuration values, never
+ * the request-derived prefix: an attacker varying the prefix
+ * must not be able to flood stderr with one warning per prefix.
+ * The prefix shown in the message is charset-validated and
+ * truncated for the same reason.
  */
 export function warnOnBaseMismatch(state: ServerState, pathname: string): void {
   for (const signal of ['traces', 'logs'] as const) {
@@ -119,14 +135,15 @@ export function warnOnBaseMismatch(state: ServerState, pathname: string): void {
     if (!/^\/[A-Za-z0-9._~!$&'()*+,;=:@%-]+(\/[A-Za-z0-9._~!$&'()*+,;=:@%-]+)*$/.test(prefix)) {
       continue;
     }
+    const shownPrefix = prefix.length > 64 ? `${prefix.slice(0, 61)}...` : prefix;
     warnOnce(
       state.internals,
-      `base-mismatch:${state.basePath ?? ''}:${prefix}:${state.relayPath}`,
-      `spectro: a relay request arrived under '${prefix}' but sveltekit.basePath is ` +
+      `base-mismatch:${state.basePath ?? ''}:${state.relayPath}`,
+      `spectro: a relay request arrived under '${shownPrefix}' but sveltekit.basePath is ` +
         `${state.basePath === undefined ? 'not configured' : `'${state.basePath}'`}; ` +
         `relay interception missed and the application route ran. Set ` +
-        `sveltekit.basePath to '${prefix}' (and include it in the browser ` +
-        `client's relayPath) if the app is deployed under that base.`,
+        `sveltekit.basePath to the deployment base (and include it in the browser ` +
+        `client's relayPath) if the app is deployed under a base.`,
     );
     return;
   }
@@ -205,11 +222,7 @@ function mergeDiagnostics(state: ServerState, entry: CacheEntry): void {
   }
 }
 
-function handlerFor(
-  state: ServerState,
-  origin: string,
-  signal: RelaySignal,
-): CacheEntry | Response {
+function handlerFor(state: ServerState, signal: RelaySignal): CacheEntry | Response {
   const tracesBase = upstreamBase(state, 'traces');
   const logsBase = upstreamBase(state, 'logs');
   const base = signal === 'traces' ? tracesBase : logsBase;
@@ -228,13 +241,15 @@ function handlerFor(
             'Set endpoint in init() or OTEL_EXPORTER_OTLP_ENDPOINT in the server environment.',
     );
   }
-  // One handler per origin when both signals share a base (the
-  // normal base-endpoint configuration), so rate limits cover
-  // traces and logs together. Divergent per-signal endpoints get
-  // one handler per origin and signal, with limiter state split
-  // by signal — the only shape the standalone handler can express.
+  // One handler when both signals share a base (the normal
+  // base-endpoint configuration), so rate limits cover traces
+  // and logs together. Divergent per-signal endpoints get one
+  // handler per signal, with limiter state split by signal —
+  // the only shape the relay core can express. Either way the
+  // handler is shared across origins: the trusted origin is a
+  // per-request value, not part of the cache key.
   const sharedBase = tracesBase !== undefined && tracesBase === logsBase;
-  const key = sharedBase ? origin : `${origin}\n${signal}`;
+  const key = sharedBase ? base : `${base}\n${signal}`;
   const cache = cacheFor(state);
   const existing = cache.get(key);
   if (existing !== undefined) {
@@ -253,10 +268,9 @@ function handlerFor(
     return existing;
   }
   const options = state.server.sveltekit;
-  const addresses = new WeakMap<Request, string | null>();
-  let handler: RelayHandler;
+  let handler: InternalRelayHandler;
   try {
-    handler = createRelayHandler({
+    handler = createRelayHandlerInternal({
       upstreamEndpoint: base,
       // Credentials from the resolved server configuration only;
       // client Authorization/Cookie headers are never forwarded
@@ -267,10 +281,8 @@ function handlerFor(
       ...(state.server.release !== undefined ? { release: state.server.release } : {}),
       ...(options?.relayAuth !== undefined ? { auth: options.relayAuth } : {}),
       allowAnonymous: options?.allowAnonymousRelay ?? false,
-      trustedOrigin: origin,
-      // Trusted client address from SvelteKit, per request. The
-      // relay never parses forwarded headers itself (spec 8.4).
-      getClientAddress: (request) => addresses.get(request) ?? null,
+      // No fixed trustedOrigin: supplied per request from
+      // event.url.origin in handleRelayRequest.
       ...(options?.relayLimits !== undefined ? { limits: options.relayLimits } : {}),
     });
   } catch (error) {
@@ -292,7 +304,6 @@ function handlerFor(
   const entry: CacheEntry = {
     handler,
     merged: handler.diagnostics(),
-    addresses,
   };
   cache.set(key, entry);
   evict(cache);
@@ -310,10 +321,13 @@ function evict(cache: Map<string, CacheValue>): void {
 }
 
 /**
- * Delegate one intercepted request to the per-origin relay
- * handler. Relay requests produce no RED metrics and no span
- * enrichment; the caller runs this inside an unsampled context
- * so native and auth-callback spans stay out of the export.
+ * Delegate one intercepted request to the shared relay handler,
+ * supplying this request's trusted origin (from `event.url`,
+ * the one place `event.url` is trusted — its pathname is not,
+ * see relaySignal) and trusted client address. Relay requests
+ * produce no RED metrics and no span enrichment; the caller
+ * stamps the native spans and marks the trace dropped, and runs
+ * this inside an unsampled context.
  */
 export async function handleRelayRequest(
   state: ServerState,
@@ -345,7 +359,7 @@ export async function handleRelayRequest(
         'relay requests return 503.',
     );
   }
-  const entry = handlerFor(state, origin, signal);
+  const entry = handlerFor(state, signal);
   if (entry instanceof Response) {
     return entry;
   }
@@ -356,9 +370,11 @@ export async function handleRelayRequest(
   } catch {
     address = null;
   }
-  entry.addresses.set(event.request, address);
   try {
-    return await entry.handler(event.request);
+    return await entry.handler(event.request, {
+      trustedOrigin: origin,
+      clientAddress: address,
+    });
   } catch {
     // The relay handler handles its own failure modes; anything
     // escaping it is a spectro bug, answered as a relay 502
@@ -369,7 +385,6 @@ export async function handleRelayRequest(
       headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
     });
   } finally {
-    entry.addresses.delete(event.request);
     mergeDiagnostics(state, entry);
   }
 }

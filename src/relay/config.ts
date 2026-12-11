@@ -7,7 +7,7 @@ import {
   warnUnknownConfigKeys,
 } from '../core/config.js';
 import { SpectroConfigError } from '../types.js';
-import type { RelayLimits, RelayOptions } from './index.js';
+import type { InternalRelayOptions, RelayLimits } from './handler.js';
 
 /**
  * Relay option resolution (spec sections 8.3, 5.4): upstream
@@ -35,9 +35,10 @@ export interface ResolvedRelayOptions {
   serviceName: string;
   environment?: string;
   release?: string;
-  auth?: RelayOptions['auth'];
+  auth?: InternalRelayOptions['auth'];
   allowAnonymous: boolean;
-  trustedOrigin: string;
+  /** Fixed trusted origin; absent when supplied per request (internal). */
+  trustedOrigin?: string;
   getClientAddress: (request: Request) => string | null;
   limits: ResolvedRelayLimits;
   warn: WarnFn;
@@ -211,7 +212,7 @@ function validateUpstreamHeaders(
   return Object.freeze(result);
 }
 
-export function resolveRelayOptions(options: RelayOptions): ResolvedRelayOptions {
+export function resolveRelayOptions(options: InternalRelayOptions): ResolvedRelayOptions {
   if (typeof options !== 'object' || options === null || Array.isArray(options)) {
     throw new SpectroConfigError('relay options must be an object');
   }
@@ -270,7 +271,9 @@ export function resolveRelayOptions(options: RelayOptions): ResolvedRelayOptions
     serviceName: validateServiceName(options.serviceName),
     auth: options.auth,
     allowAnonymous,
-    trustedOrigin: validateTrustedOrigin(options.trustedOrigin),
+    ...(options.trustedOrigin !== undefined
+      ? { trustedOrigin: validateTrustedOrigin(options.trustedOrigin) }
+      : {}),
     getClientAddress: options.getClientAddress ?? (() => null),
     limits: resolveLimits(options.limits, warn),
     warn,
