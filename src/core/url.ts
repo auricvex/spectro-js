@@ -103,8 +103,12 @@ export function normalizeUrl(url: string): string {
 // left boundary, so a long run of scheme characters cannot trigger
 // quadratic backtracking: attempts inside a run fail on the boundary
 // immediately, and the attempt at the run start is bounded.
+// Bare-path segments are non-empty (one optional trailing slash),
+// so segment partitioning is unambiguous; a double slash in a bare
+// path is matched as a following relative URL instead, which
+// redacts the same query.
 const URL_CANDIDATE =
-  /(?<![A-Za-z0-9._~%+/-])(?:[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[^\s"'<>\])}]+|\/\/[^\s"'<>\])}]+|(?:\.{1,2})?\/[^\s"'<>\])}]*|[A-Za-z0-9._~%-]+(?:\/[A-Za-z0-9._~%-]*)*(?:[?#;][^\s"'<>\])}]*)?|[?#][A-Za-z0-9_.\-%]+=[^\s"'<>\])}]*)/g;
+  /(?<![A-Za-z0-9._~%+/-])(?:[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[^\s"'<>\])}]+|\/\/[^\s"'<>\])}]+|(?:\.{1,2})?\/[^\s"'<>\])}]*|[A-Za-z0-9._~%-]+(?:\/[A-Za-z0-9._~%-]+)*\/?(?:[?#;][^\s"'<>\])}]*)?|[?#][A-Za-z0-9_.\-%]+=[^\s"'<>\])}]*)/g;
 const TRAILING_PUNCTUATION = /[.,;:!?]+$/;
 const USERINFO = /^([A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/|\/\/)[^/@\s]+@/;
 const MATRIX_PARAM = /;([^/;]*=[^/;]*)/g;
