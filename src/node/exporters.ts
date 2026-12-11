@@ -15,7 +15,7 @@ import type { ResolvedNodeConfig } from './config.js';
 import { getCaptureSink } from './internal.js';
 
 /** spectro version reported in resource/scope attributes. */
-export const SPECTRO_VERSION = '0.0.0';
+export const SPECTRO_VERSION = '0.1.0';
 
 /**
  * Build the resource from the allowlist only (spec 6.6): service

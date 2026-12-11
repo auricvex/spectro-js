@@ -16,9 +16,7 @@ named in this repository.
 - `test/` holds the Vitest suites. `scripts/` holds package checks
   run in CI.
 
-The package version is `0.0.0` until the first release, planned as
-`0.1.0`. Nothing has been published to npm yet, and Phase 4 (docs and
-release) is not done. Publishing uses npm Trusted Publishing (OIDC)
+The current release is `0.1.0`. Publishing uses npm Trusted Publishing (OIDC)
 with provenance; there is no long-lived npm token. See "Releases"
 below.
 
@@ -146,7 +144,7 @@ with a short-lived npm token stored only as the temporary
 which publishes the `0.0.0` placeholder under the `bootstrap` dist
 tag. Immediately afterwards, configure the Trusted Publisher for
 `@auricvex/spectro` on npmjs.com, delete the secret, and revoke the
-token. Every later release goes through the tag flow above. Until
-that bootstrap and the first tag happen, spectro remains
-pre-release: Phase 4 preparation is done (see `RELEASING.md` for
-the first-release checklist) and nothing is on npm yet.
+token. Every later release goes through the tag flow above. That
+bootstrap is done: `@auricvex/spectro` exists on npm and the Trusted
+Publisher is configured, so releases are tag-only from here (see
+`RELEASING.md`).

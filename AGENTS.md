@@ -115,7 +115,7 @@ Hand-written changelog + tag (no Changesets, no release bot). Bump
 creates the GitHub Release from the changelog section, and publishes
 via OIDC with provenance. Pre-1.0, minor versions may break API and
 the changelog documents every break; patch versions never break.
-First-ever publish is the one-time bootstrap dispatch publishing the
-`0.0.0` placeholder with the temporary `NPM_BOOTSTRAP_TOKEN` secret
-(placeholder-first is mandatory; delete the secret and revoke the
-token immediately after) — see CONTRIBUTING.md "Releases".
+The one-time bootstrap (0.0.0 placeholder via temporary
+`NPM_BOOTSTRAP_TOKEN` secret) is done and the Trusted Publisher is
+configured; never re-run bootstrap or add a token secret. See
+CONTRIBUTING.md "Releases".

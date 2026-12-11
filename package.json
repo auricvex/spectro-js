@@ -1,6 +1,6 @@
 {
   "name": "@auricvex/spectro",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "spectro for JavaScript/TypeScript: simple observability collection for Node.js, the browser, and SvelteKit over OTLP",
   "keywords": [
     "opentelemetry",

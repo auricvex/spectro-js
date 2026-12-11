@@ -9,13 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Nothing yet. Entries for the next release go here.
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-12
 
-First release. Draft section: the date replaces `Unreleased` in this
-heading in the same change that bumps `package.json` from `0.0.0` to
-`0.1.0`, immediately before the `v0.1.0` tag (see `RELEASING.md`).
-Until that tag is pushed and the release workflow publishes, nothing
-below is on npm.
+First release.
 
 ### Added
 

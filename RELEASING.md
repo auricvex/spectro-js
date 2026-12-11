@@ -7,6 +7,12 @@ first, because npm Trusted Publishing can only be configured on a
 package that already exists on npm, so the very first publish cannot
 use OIDC.
 
+Status: steps 1-6 are done (2026-12-12) — the `0.0.0` placeholder is
+published, the secret is deleted, and the Trusted Publisher is
+configured. The bootstrap section below is kept as the historical
+record of how the first publish worked; do not run it again. The
+remaining first-release steps are 7-11.
+
 Work through the first-release checklist in order. Steps marked
 **manual** happen in the npm or GitHub web UI and cannot be done from
 this repository. Never put an npm token in a workflow input, a file,

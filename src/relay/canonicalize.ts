@@ -43,8 +43,8 @@ export interface RelayIdentity {
 
 /** Scope name/version are replaced with spectro's own (section 8.5). */
 export const RELAY_SCOPE_NAME = '@auricvex/spectro';
-/** Kept in step with the package version; 0.0.0 until first release. */
-export const RELAY_SCOPE_VERSION = '0.0.0';
+/** Kept in step with the package version. */
+export const RELAY_SCOPE_VERSION = '0.1.0';
 
 const MAX_RESOURCE_ENTRIES = 16;
 const MAX_SCOPE_ENTRIES = 64;

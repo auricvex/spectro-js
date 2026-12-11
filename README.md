@@ -1,5 +1,13 @@
 # spectro for JavaScript / TypeScript
 
+[![npm version](https://img.shields.io/npm/v/@auricvex/spectro)](https://www.npmjs.com/package/@auricvex/spectro)
+[![npm downloads](https://img.shields.io/npm/dm/@auricvex/spectro)](https://www.npmjs.com/package/@auricvex/spectro)
+[![CI](https://github.com/auricvex/spectro-js/actions/workflows/ci.yml/badge.svg)](https://github.com/auricvex/spectro-js/actions/workflows/ci.yml)
+[![E2E](https://github.com/auricvex/spectro-js/actions/workflows/e2e.yml/badge.svg)](https://github.com/auricvex/spectro-js/actions/workflows/e2e.yml)
+[![Audit](https://github.com/auricvex/spectro-js/actions/workflows/audit.yml/badge.svg)](https://github.com/auricvex/spectro-js/actions/workflows/audit.yml)
+[![License: MIT](https://img.shields.io/npm/l/@auricvex/spectro)](LICENSE)
+[![Node](https://img.shields.io/node/v/@auricvex/spectro)](package.json)
+
 **spectro makes collecting observability simple.**
 
 One call per runtime, one required field, safe defaults: traces, logs,
@@ -16,9 +24,7 @@ pnpm add @auricvex/spectro @opentelemetry/api
 
 `@opentelemetry/api` is a peer dependency, so the application and
 spectro share exactly one API instance. Node.js `>=22.15.0` is
-required. spectro is not yet published to npm (see Status below);
-until the first `0.1.0` release, use the package from this
-repository's workspace.
+required.
 
 Endpoint and credentials come from the environment, never from
 code:
@@ -102,10 +108,7 @@ for the SvelteKit 3 and SvelteKit 2 syntax. For a Node.js
 service without SvelteKit, one `init()` is the whole setup;
 see [Node.js](#nodejs) below.
 
-> **Status: pre-release; Phase 4 preparation (documentation and
-> release gates) is done and `0.1.0` is pending the maintainer's
-> one-time npm bootstrap.** spectro is not yet published to npm
-> and must not be used in production. The Node.js, browser,
+> **Status: `0.1.0`, first release.** The Node.js, browser,
 > relay, SvelteKit, and testing entries are built in this
 > repository and exercised by the test and e2e suites; the table
 > below states exactly what exists. spectro never fakes telemetry
