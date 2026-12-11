@@ -20,6 +20,7 @@ import type {
 import { type ComposedProviders, composeProviders } from './compose.js';
 import type { ResolvedNodeConfig } from './config.js';
 import { createEscapeHatch, emitSpanErrorLog, tracedWith } from './escape.js';
+import { SPECTRO_VERSION } from './exporters.js';
 import { collectMetricsDropping, flushAll, withTimeout } from './flush.js';
 import { setNodeInstanceInternals } from './internal.js';
 import { errorLogAttributes, NodeLogger } from './logger.js';
@@ -145,6 +146,24 @@ export class NodeInstance implements SpectroGuard {
       runtime: 'node',
     });
     setNodeInstanceInternals({
+      sveltekit: {
+        serviceName: config.serviceName,
+        ...(config.environment !== undefined ? { environment: config.environment } : {}),
+        ...(config.release !== undefined ? { release: config.release } : {}),
+        endpoints: config.endpoints,
+        headers: config.headers,
+        ...(config.sveltekit !== undefined ? { sveltekit: config.sveltekit } : {}),
+        sdkDisabled: config.sdkDisabled,
+        diagnostics: this.#diagnostics,
+        logger: this.#logger,
+        isEnabled: () => this.enabled,
+        isActive: () => this.#state === 'active',
+        captureException: (error, attributes) => {
+          this.captureException(error, attributes);
+        },
+        tracer: () =>
+          this.#composed?.tracerProvider.getTracer('@auricvex/spectro', SPECTRO_VERSION),
+      },
       diagnostics: this.#diagnostics,
       serviceName: config.serviceName,
       sdkDisabled: config.sdkDisabled,

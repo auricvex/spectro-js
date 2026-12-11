@@ -100,6 +100,15 @@ export function composeProviders(
     },
   });
 
+  // Relay-prefixed native spans never export (spec 10.3). The
+  // route pattern is base-stripped while url.path includes the
+  // base, so both prefix forms are dropped. The default relay
+  // path applies even when no sveltekit options were given: the
+  // handle intercepts it (fail-closed) either way.
+  const relayPath = config.sveltekit?.relayPath ?? '/__spectro';
+  const basePath = config.sveltekit?.basePath;
+  const relayPathPrefixes =
+    basePath === undefined ? [relayPath] : [relayPath, `${basePath}${relayPath}`];
   const tracerProvider = new TracerProvider({
     resource,
     sampler: createAlwaysRecordSampler(
@@ -108,6 +117,7 @@ export function composeProviders(
         forceKeep: config.sampling.forceKeep,
         mode: config.samplerMode,
         diagnostics,
+        relayPathPrefixes,
       }),
     ),
     spanProcessors: [
@@ -117,6 +127,7 @@ export function composeProviders(
         redaction,
         isEnabled: hooks.isEnabled,
         onErrorSpan: hooks.onErrorSpan,
+        relayPathPrefixes,
       }),
     ],
     spanLimits: {

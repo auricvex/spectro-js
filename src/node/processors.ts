@@ -38,6 +38,42 @@ export interface SamplerAdapterOptions {
   forceKeep: readonly SamplingRule[];
   mode: SamplerMode;
   diagnostics: DiagnosticsStore;
+  /**
+   * Relay path prefixes (the configured relay path, plus the
+   * base-prefixed form). Native spans for relay traffic are
+   * dropped, never exported as application traces (spec 10.3).
+   */
+  relayPathPrefixes?: readonly string[];
+}
+
+/**
+ * True when a span's route/path attributes place it under a relay
+ * prefix: exact prefix or prefix plus a path boundary, so a route
+ * like `/__spectro-admin` is application traffic, not relay
+ * traffic. `http.route` is the base-stripped pattern; `url.path`
+ * and `http.target` include any configured base, which is why
+ * both prefix forms are checked against every attribute.
+ */
+export function isRelayPrefixedSpan(
+  attributes: Record<string, unknown>,
+  prefixes: readonly string[] | undefined,
+): boolean {
+  if (prefixes === undefined || prefixes.length === 0) {
+    return false;
+  }
+  for (const key of ['http.route', 'url.path', 'http.target'] as const) {
+    const value = attributes[key];
+    if (typeof value !== 'string') {
+      continue;
+    }
+    const path = value.split(/[?#]/)[0] ?? value;
+    for (const prefix of prefixes) {
+      if (path === prefix || path.startsWith(`${prefix}/`)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -63,6 +99,18 @@ export class SpectroSampler implements Sampler {
   ): SamplingResult {
     const { diagnostics } = this.#options;
     diagnostics.increment('spansStarted');
+    if (
+      isRelayPrefixedSpan(attributes as Record<string, unknown>, this.#options.relayPathPrefixes)
+    ) {
+      // Relay traffic is telemetry, not application traffic: the
+      // native root span is sampled out here so its sequenced and
+      // load children inherit the unsampled parent and the whole
+      // trace stays out of the export (spec 10.3). Counted once,
+      // here; the processor recognises the same prefix and does
+      // not count or error-log it again.
+      diagnostics.increment('spansSampledOut');
+      return { decision: SamplingDecision.NOT_RECORD };
+    }
     let decision: ReturnType<typeof evaluateSampling>;
     try {
       const parentSpan = trace.getSpan(parentContext);
@@ -115,6 +163,8 @@ export interface ProcessorSharedOptions {
 
 export interface SpanProcessorOptions extends ProcessorSharedOptions {
   queue: BoundedBatchQueue<ReadableSpan>;
+  /** Relay path prefixes whose spans never export (spec 10.3). */
+  relayPathPrefixes?: readonly string[];
   /**
    * Emit the error log for an error-status span (spec 6.5). Called
    * after redaction, with redacted values, for sampled and
@@ -145,6 +195,23 @@ export class SpectroSpanProcessor implements SpanProcessor {
   onEnd(span: ReadableSpan): void {
     const { diagnostics } = this.#options;
     try {
+      if (
+        isRelayPrefixedSpan(
+          span.attributes as Record<string, unknown>,
+          this.#options.relayPathPrefixes,
+        )
+      ) {
+        // Relay-prefixed native span (spec 10.3): never exported,
+        // never error-logged. The sampler already counted it in
+        // spansSampledOut when the prefix was visible at span
+        // start; a sampled span here means the prefix only became
+        // visible late, so count the drop now — exactly once
+        // either way.
+        if ((span.spanContext().traceFlags & TraceFlags.SAMPLED) !== 0) {
+          diagnostics.increment('spansSampledOut');
+        }
+        return;
+      }
       if (!this.#options.isEnabled()) {
         // Enabled off: spans are sampled out at the processor so
         // traced() and context propagation keep working (6.9).

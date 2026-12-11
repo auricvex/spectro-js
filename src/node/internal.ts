@@ -1,8 +1,11 @@
+import type { Tracer } from '@opentelemetry/api';
 import type { ReadableLogRecord } from '@opentelemetry/sdk-logs';
 import type { ResourceMetrics } from '@opentelemetry/sdk-metrics';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace';
 
 import type { DiagnosticsStore } from '../core/diagnostics.js';
+import type { Attributes, Logger } from '../types.js';
+import type { SignalName, SvelteKitServerOptions } from './config-types.js';
 import type { HttpServerRequestRecord } from './metrics.js';
 
 /**
@@ -43,17 +46,20 @@ import type { HttpServerRequestRecord } from './metrics.js';
  * Threat model for this seam: the sink keys are guessable
  * (`Symbol.for` names are not secrets), so any code already running
  * in the process could register a sink and receive a copy of
- * redacted telemetry, or read diagnostics/queue depths through the
- * internals. That is accepted: in-process code can already read
- * process memory, environment, and every global, so the seam grants
- * no capability an attacker with code execution in the process
- * does not already have. The seam must never become a network or
- * cross-process surface, must never expose unredacted records or
- * credentials (it receives only post-redaction batches and counts),
- * and must not be reachable from remote input — the relay and
- * browser entries do not import this module. If any of those
- * properties would change, the seam needs a real capability check,
- * not a more obscure symbol name.
+ * redacted telemetry, read diagnostics/queue depths through the
+ * internals, or read the resolved upstream headers the SvelteKit
+ * relay forwards with. That is accepted: in-process code can
+ * already read process memory, environment (where those headers
+ * came from), and every global, so the seam grants no capability
+ * an attacker with code execution in the process does not already
+ * have. The seam must never become a network or cross-process
+ * surface, must never expose unredacted records, and must not be
+ * reachable from remote input — the relay and browser entries do
+ * not import this module; only the SvelteKit server entry reads
+ * the resolved configuration, and it sends the headers only to
+ * the configured upstream. If any of those properties would
+ * change, the seam needs a real capability check, not a more
+ * obscure symbol name.
  */
 
 export interface SpectroCaptureSink {
@@ -62,7 +68,41 @@ export interface SpectroCaptureSink {
   onMetrics?(metrics: ResourceMetrics): void;
 }
 
+/**
+ * What the SvelteKit server entry needs from the live Node
+ * instance: the resolved configuration (the single config path is
+ * `init({ sveltekit: {...} })`, spec section 10.3), the logger and
+ * capture path, a tracer bound to spectro's own provider (never
+ * the global API objects, which could belong to a foreign
+ * provider), and the diagnostics store relay counters merge into
+ * (spec section 4.6). Upstream headers ride along because the
+ * relay forwards with them; they never leave the process except
+ * to the configured upstream.
+ */
+export interface SvelteKitServerInternals {
+  readonly serviceName: string;
+  readonly environment?: string;
+  readonly release?: string;
+  /** Resolved per-signal export URLs; absent = no upstream. */
+  readonly endpoints: Partial<Record<SignalName, string>>;
+  /** Upstream headers from OTEL_EXPORTER_OTLP_HEADERS only. */
+  readonly headers: Record<string, string>;
+  readonly sveltekit?: SvelteKitServerOptions;
+  readonly sdkDisabled: boolean;
+  readonly diagnostics: DiagnosticsStore;
+  readonly logger: Logger;
+  /** Effective enabled state (false when SDK-disabled). */
+  isEnabled(): boolean;
+  /** True only while the instance is active (not shutting down). */
+  isActive(): boolean;
+  captureException(error: unknown, attributes?: Attributes): void;
+  /** Tracer on spectro's provider; undefined when SDK-disabled. */
+  tracer(): Tracer | undefined;
+}
+
 export interface NodeInstanceInternals {
+  /** SvelteKit server-entry seam; see {@link SvelteKitServerInternals}. */
+  readonly sveltekit: SvelteKitServerInternals;
   readonly diagnostics: DiagnosticsStore;
   readonly serviceName: string;
   readonly sdkDisabled: boolean;
