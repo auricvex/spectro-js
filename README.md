@@ -317,7 +317,15 @@ honouring the incoming `traceparent`.
 `^2.70.0 || ^3.0.0`, verified against SvelteKit 3.5.2 and
 2.70.4, both with `adapter-node` (6.0.7 and 5.5.8 respectively).
 Unsupported versions fail at install through the peer range
-rather than misbehaving at runtime. `adapter-static` has no
+rather than misbehaving at runtime. The Kit 2 line is unpatched
+upstream for known advisories (including a high-severity
+remote-functions form DoS, `GHSA-3r8g-jcqq-3p5j`, patched only in
+Kit >=3.1.1), so for production use SvelteKit >=3.5.2 on the patched
+Kit 3 line. The Kit 2 end of the peer range is retained as
+compatibility evidence for existing Kit 2 applications, not as a
+recommendation to stay on Kit 2; the Kit 2 example is a test-only
+fixture and is never deployed (see
+[`examples/sveltekit-kit2`](examples/sveltekit-kit2)). `adapter-static` has no
 server, so there is nothing for the `/sveltekit` server entry to
 do: use the browser entry with a generic endpoint, or a relay
 hosted elsewhere, and leave the server entry unused.

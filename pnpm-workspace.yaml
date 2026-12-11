@@ -31,3 +31,26 @@ minimumReleaseAgeExclude:
   - "@playwright/test@1.66.0"
   - playwright-core@1.66.0
   - playwright@1.66.0
+# Audit ignores for the example-only SvelteKit 2.70.4 pin in
+# examples/sveltekit-kit2. The library ships no @sveltejs/kit (it is an
+# optional peer dependency); that example is a compatibility-test fixture
+# for the peer-range lower bound and is never deployed, and it uses
+# neither remote functions nor query.batch. Upstream has no patched
+# Kit 2 release for these advisories (the fixes landed only on the
+# Kit 3 line), so there is no Kit 2 version to upgrade the fixture to.
+# Remove these ignores when the Kit 2 example is dropped.
+# Note: pnpm 12.29 warns auditConfig is deprecated in favour of
+# audit.ignore and pnpm 13 will not read auditConfig; migrate the
+# key when the pinned pnpm is upgraded.
+#   GHSA-3r8g-jcqq-3p5j  high     remote-functions form DoS (patched >=3.1.1)
+#   GHSA-6cf5-gc4q-fm3x  moderate query.batch collision (patched >=3.1.1)
+#   GHSA-27mw-82g8-phjj  low      prerender XSS (patched on Kit 3)
+#   GHSA-pfhg-q3qv-9q6r  low      redirect (patched on Kit 3)
+#   GHSA-pxg6-pf52-xh8x  low      cookie, via the Kit 2 adapter chain
+auditConfig:
+  ignoreGhsas:
+    - GHSA-3r8g-jcqq-3p5j
+    - GHSA-6cf5-gc4q-fm3x
+    - GHSA-27mw-82g8-phjj
+    - GHSA-pfhg-q3qv-9q6r
+    - GHSA-pxg6-pf52-xh8x
