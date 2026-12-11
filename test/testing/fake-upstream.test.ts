@@ -1,3 +1,4 @@
+import { request as httpRequest } from 'node:http';
 import { gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -63,6 +64,8 @@ describe('testing/fake-upstream capture and decoding', () => {
     expect(span.resourceAttributes['service.name']).toBe('example-service');
     expect(span.scopeName).toBe('example-scope');
     expect(span.scopeVersion).toBe('1.2.3');
+    expect(span.scopeAttributes['example.scope']).toBe('traces');
+    expect(span.traceState).toBe('example=state1');
     expect(span.startTimeUnixNano).toBe('1700000000000000000');
     expect(findSpans(upstream, (entry) => entry.kind === 'server')).toHaveLength(1);
 
@@ -73,6 +76,7 @@ describe('testing/fake-upstream capture and decoding', () => {
     expect(log.severityNumber).toBe(9);
     expect(log.traceId).toBe(TRACE_ID);
     expect(log.spanId).toBe(SPAN_ID);
+    expect(log.scopeAttributes['example.scope']).toBe('logs');
 
     // Events are captured separately, never double-counted as logs.
     expect(upstream.logs).toHaveLength(1);
@@ -83,6 +87,7 @@ describe('testing/fake-upstream capture and decoding', () => {
     const counter = expectMetric(upstream, 'example.requests', {
       attributes: { 'http.request.method': 'GET' },
     });
+    expect(counter.scopeAttributes['example.scope']).toBe('metrics');
     expect(counter.kind).toBe('sum');
     expect(counter.value).toBe(42);
     expect(counter.unit).toBe('{request}');
@@ -242,16 +247,232 @@ describe('testing/fake-upstream capture and decoding', () => {
     expect(upstream.requests[2]?.signal).toBe('unknown');
   });
 
-  it('redacts credential headers in captured requests', async () => {
+  it('redacts credential headers in captured requests, custom ones included', async () => {
     upstream = await startFakeUpstream();
     await post(upstream, '/v1/logs', logsPayload(), {
       authorization: 'Bearer example-secret-value',
       'x-api-key': 'example-secret-value',
+      // Custom credential headers: tokenized matching must catch
+      // these exactly as attribute redaction would, never capture
+      // them in the clear.
+      'x-auth-token': 'example-secret-value',
+      'x-session-token': 'example-secret-value',
+      'api-key': 'example-secret-value',
+      cookie: 'session=example-secret-value',
+      // Lookalikes are not credentials and stay readable.
+      'x-author': 'example-author',
     });
     const [request] = upstream.requests;
-    expect(request?.headers['authorization']).toBe('[REDACTED]');
-    expect(request?.headers['x-api-key']).toBe('[REDACTED]');
+    for (const name of [
+      'authorization',
+      'x-api-key',
+      'x-auth-token',
+      'x-session-token',
+      'api-key',
+      'cookie',
+    ]) {
+      expect(request?.headers[name], name).toBe('[REDACTED]');
+    }
+    expect(request?.headers['x-author']).toBe('example-author');
     expect(JSON.stringify(upstream.requests)).not.toContain('example-secret-value');
+  });
+
+  it('secret check searches decoded values, headers, scope attributes, tracestate', async () => {
+    upstream = await startFakeUpstream();
+    // Quote + backslash + newline: JSON serialization escapes all
+    // three, so a substring search over serialized text would
+    // false-pass. The decoded-value search must still catch it.
+    const escapedSecret = 's3cr"et\\value\nline';
+    await post(upstream, '/v1/traces', {
+      resourceSpans: [
+        {
+          scopeSpans: [
+            {
+              scope: {
+                name: 'example-scope',
+                attributes: [{ key: 'example.note', value: { stringValue: 'scope-secret' } }],
+              },
+              spans: [
+                {
+                  traceId: TRACE_ID,
+                  spanId: SPAN_ID,
+                  name: 'example.operation',
+                  traceState: 'example=tracestate-secret',
+                  attributes: [{ key: 'example.note', value: { stringValue: escapedSecret } }],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    for (const secret of [escapedSecret, 'scope-secret', 'tracestate-secret']) {
+      expect(() => expectNoSecretInCapturedTelemetry(upstream as FakeUpstream, secret)).toThrow(
+        /redacted before export/,
+      );
+      try {
+        expectNoSecretInCapturedTelemetry(upstream, secret);
+        expect.unreachable('should have thrown');
+      } catch (error) {
+        expect(String(error)).not.toContain(secret);
+      }
+    }
+
+    // A secret in a non-credential request header is covered when
+    // the upstream itself is the source.
+    await post(upstream, '/v1/logs', logsPayload(), { 'x-example-note': 'header-secret' });
+    expect(() =>
+      expectNoSecretInCapturedTelemetry(upstream as FakeUpstream, 'header-secret'),
+    ).toThrow(/redacted before export/);
+    expectNoSecretInCapturedTelemetry(upstream, 'never-present-secret');
+  });
+
+  it('failure messages redact and truncate captured values', async () => {
+    upstream = await startFakeUpstream();
+    const longName = `example.${'x'.repeat(300)}`;
+    await post(upstream, '/v1/traces', {
+      resourceSpans: [
+        {
+          scopeSpans: [{ spans: [{ traceId: TRACE_ID, spanId: SPAN_ID, name: longName }] }],
+        },
+      ],
+    });
+    await post(upstream, '/v1/logs', {
+      resourceLogs: [
+        {
+          scopeLogs: [
+            {
+              logRecords: [
+                {
+                  severityNumber: 9,
+                  body: { stringValue: `password=hunter2-secret-value ${'y'.repeat(300)}` },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+    let spanError = '';
+    try {
+      expectSpan(upstream, 'missing.span', { attributes: { apiKey: 'expected-secret-value' } });
+    } catch (error) {
+      spanError = String(error);
+    }
+    expect(spanError).toContain('missing.span');
+    expect(spanError).not.toContain(longName);
+    expect(spanError).not.toContain('expected-secret-value');
+    expect(spanError.length).toBeLessThan(400);
+
+    let logError = '';
+    try {
+      expectLog(upstream, 'missing log');
+    } catch (error) {
+      logError = String(error);
+    }
+    expect(logError).toContain('missing log');
+    expect(logError).not.toContain('hunter2-secret-value');
+    expect(logError.length).toBeLessThan(400);
+  });
+
+  it('oversized bodies are refused while reading; gzip expansion is bounded', async () => {
+    upstream = await startFakeUpstream({ maxBodyBytes: 1024 });
+
+    const oversized = await fetch(`${upstream.url}/v1/logs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ padding: 'x'.repeat(100_000) }),
+    });
+    expect(oversized.status).toBe(413);
+    expect(upstream.requests[0]?.parseError).toMatch(/exceeded 1024 bytes/);
+
+    // Chunked (no Content-Length): reading stops at the cap
+    // mid-stream instead of draining the whole body.
+    const chunkedStatus = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest(
+        `${upstream?.url}/v1/logs`,
+        { method: 'POST', headers: { 'content-type': 'application/json' } },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolve(res.statusCode ?? 0));
+        },
+      );
+      req.on('error', reject);
+      for (let index = 0; index < 50; index += 1) {
+        req.write('x'.repeat(4096));
+      }
+      req.end();
+    });
+    expect(chunkedStatus).toBe(413);
+
+    // The server is unharmed and the next request works.
+    expect((await post(upstream, '/v1/logs', logsPayload())).status).toBe(200);
+    expectLog(upstream, 'operation complete');
+
+    // A small gzip body that expands past the cap is rejected, and
+    // the parseError echoes none of the expanded content.
+    const bomb = await fetch(`${upstream.url}/v1/logs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' },
+      body: gzipSync(JSON.stringify({ padding: 'example-secret-value'.repeat(1000) })),
+    });
+    expect(bomb.status).toBe(400);
+    const bombRequest = upstream.requests.at(-1);
+    expect(bombRequest?.parseError).toMatch(/decompressed within the size limit/);
+    expect(bombRequest?.parseError).not.toContain('example-secret-value');
+  });
+
+  it('parseError never echoes body content', async () => {
+    upstream = await startFakeUpstream();
+    const malformed = await fetch(`${upstream.url}/v1/traces`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{"token":"example-secret-value",}',
+    });
+    expect(malformed.status).toBe(400);
+    expect(upstream.requests[0]?.parseError).toBe('body is not valid JSON');
+    expect(JSON.stringify(upstream.requests)).not.toContain('example-secret-value');
+  });
+
+  it('snapshots are deep copies, including onRequest arguments', async () => {
+    upstream = await startFakeUpstream({
+      onRequest: (request, captured) => {
+        request.headers['x-mutated'] = 'yes';
+        const span = captured.spans[0];
+        if (span !== undefined) {
+          span.attributes['example.nested'] = { inner: 'mutated' };
+        }
+      },
+    });
+    await post(upstream, '/v1/traces', tracesPayload());
+
+    const captured = upstream.captured();
+    const span = captured.spans[0] as NonNullable<(typeof captured.spans)[number]>;
+    (span.attributes['example.tags'] as unknown[]).push('mutated');
+    (span.attributes['example.nested'] as Record<string, unknown>)['inner'] = 'mutated';
+    span.resourceAttributes['service.name'] = 'mutated';
+    span.scopeAttributes['example.scope'] = 'mutated';
+    const event = span.events[0] as NonNullable<(typeof span.events)[number]>;
+    event.attributes['exception.type'] = 'Mutated';
+    const requests = upstream.requests;
+    const firstRequest = requests[0] as NonNullable<(typeof requests)[number]>;
+    firstRequest.headers['x-mutated'] = 'yes';
+
+    const fresh = expectSpan(upstream, 'example.operation');
+    expect(fresh.attributes['example.tags']).toEqual(['a', 2]);
+    expect(fresh.attributes['example.nested']).toEqual({ inner: 'value' });
+    expect(fresh.resourceAttributes['service.name']).toBe('example-service');
+    expect(fresh.scopeAttributes['example.scope']).toBe('traces');
+    expect(fresh.events[0]?.attributes['exception.type']).toBe('ExampleError');
+    expect(upstream.requests[0]?.headers['x-mutated']).toBeUndefined();
+  });
+
+  it('IPv6 hosts produce a bracketed, usable URL', async () => {
+    upstream = await startFakeUpstream({ host: '::1' });
+    expect(upstream.url).toMatch(/^http:\/\/\[::1\]:\d+$/);
+    expect((await post(upstream, '/v1/logs', logsPayload())).status).toBe(200);
+    expectLog(upstream, 'operation complete');
   });
 
   it('setResponse exercises export failure; clear and close are idempotent', async () => {

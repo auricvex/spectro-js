@@ -33,7 +33,7 @@ describe('testing/examples-node', () => {
 
   it('example uses the Phase 1 Node API and the fake upstream', () => {
     const main = readExample('src/main.js');
-    expect(main).toContain("from '@auricvex/spectro/node'");
+    expect(main).toContain("import('@auricvex/spectro/node')");
     expect(main).toContain('init({');
     expect(main).toContain("serviceName: 'example-service'");
     expect(main).toContain('traced(');
@@ -43,6 +43,40 @@ describe('testing/examples-node', () => {
     expect(main).toContain('guard?.shutdown()');
     expect(main).toContain('OTEL_EXPORTER_OTLP_ENDPOINT');
     expect(main).toContain('@auricvex/spectro/testing');
+  });
+
+  it('example never sends real headers to the fake upstream or overrides per-signal env', () => {
+    const main = readExample('src/main.js');
+    // Per-signal endpoints select real mode (never silently
+    // overridden by the fake upstream URL)…
+    for (const name of [
+      'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT',
+      'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT',
+      'OTEL_EXPORTER_OTLP_METRICS_ENDPOINT',
+    ]) {
+      expect(main).toContain(name);
+    }
+    // …and header variables are stripped with a warning in fake
+    // mode, so real credentials never reach the local fake upstream.
+    expect(main).toContain('OTEL_EXPORTER_OTLP_HEADERS');
+    expect(main).toContain('delete process.env[name]');
+    expect(main).toContain('WARNING');
+    expect(main).toContain('expectNoSecretInCapturedTelemetry');
+  });
+
+  it('example handles OTEL_SDK_DISABLED gracefully: clear message, clean exit', () => {
+    const path = new URL('src/main.js', exampleDir).pathname;
+    const output = execFileSync(process.execPath, [path], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        OTEL_SDK_DISABLED: 'true',
+        OTEL_EXPORTER_OTLP_HEADERS: 'authorization=Bearer example-secret-value',
+      },
+    });
+    expect(output).toContain('OTEL_SDK_DISABLED=true');
+    expect(output).toContain('nothing');
+    expect(output).not.toContain('example-secret-value');
   });
 
   // The Node init() implementation lands in a parallel Phase 1 batch;

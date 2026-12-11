@@ -105,6 +105,7 @@ export function decodeAttributes(value: unknown): Attributes {
 
 export interface ScopeInfo {
   resourceAttributes: Attributes;
+  scopeAttributes: Attributes;
   scopeName?: string;
   scopeVersion?: string;
 }
@@ -114,6 +115,9 @@ export function scopeInfo(resourceEntry: JsonRecord, scopeEntry: JsonRecord): Sc
   const scope = isRecord(scopeEntry['scope']) ? scopeEntry['scope'] : {};
   const info: ScopeInfo = {
     resourceAttributes: decodeAttributes(resource['attributes']),
+    // Retained, not dropped: scope attributes are part of what left
+    // the process, so secret checks must be able to see them.
+    scopeAttributes: decodeAttributes(scope['attributes']),
   };
   const scopeName = asString(scope['name']);
   if (scopeName !== undefined) {

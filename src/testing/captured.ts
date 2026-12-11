@@ -1,3 +1,4 @@
+import { redactAttributes, redactString } from '../core/redaction.js';
 import type { Attributes, AttributeValue } from '../types.js';
 
 /**
@@ -19,6 +20,8 @@ export interface CapturedSpanLink {
   traceId: string;
   spanId: string;
   attributes: Attributes;
+  /** W3C tracestate carried by the link, when present on the wire. */
+  traceState?: string;
 }
 
 export interface CapturedSpan {
@@ -34,7 +37,11 @@ export interface CapturedSpan {
   links: CapturedSpanLink[];
   startTimeUnixNano?: string;
   endTimeUnixNano?: string;
+  /** W3C tracestate carried by the span, when present on the wire. */
+  traceState?: string;
   resourceAttributes: Attributes;
+  /** Instrumentation-scope attributes, retained so secret checks cover them. */
+  scopeAttributes: Attributes;
   scopeName?: string;
   scopeVersion?: string;
 }
@@ -52,6 +59,8 @@ export interface CapturedLogRecord {
   eventName?: string;
   timeUnixNano?: string;
   resourceAttributes: Attributes;
+  /** Instrumentation-scope attributes, retained so secret checks cover them. */
+  scopeAttributes: Attributes;
   scopeName?: string;
   scopeVersion?: string;
 }
@@ -79,6 +88,8 @@ export interface CapturedMetric {
   startTimeUnixNano?: string;
   timeUnixNano?: string;
   resourceAttributes: Attributes;
+  /** Instrumentation-scope attributes, retained so secret checks cover them. */
+  scopeAttributes: Attributes;
   scopeName?: string;
   scopeVersion?: string;
 }
@@ -117,16 +128,35 @@ export interface CapturedProvider {
   readonly closed: boolean;
 }
 
-const providers = new Set<CapturedProvider>();
+/**
+ * The provider registry lives on `globalThis` under a `Symbol.for`
+ * key, like the instance registry, so duplicate copies of this module
+ * (HMR, duplicated bundles, symlinked workspaces) share one registry:
+ * an upstream started through one copy is visible to — and cleared
+ * by — `getCapturedTelemetry()` / `resetSpectroForTests()` imported
+ * from another.
+ */
+const PROVIDERS_KEY = Symbol.for('@auricvex/spectro/testing/captured-providers');
+
+function providers(): Set<CapturedProvider> {
+  const registry = globalThis as Record<symbol, unknown>;
+  const existing = registry[PROVIDERS_KEY];
+  if (existing instanceof Set) {
+    return existing as Set<CapturedProvider>;
+  }
+  const created = new Set<CapturedProvider>();
+  registry[PROVIDERS_KEY] = created;
+  return created;
+}
 
 export function registerCapturedProvider(provider: CapturedProvider): void {
-  providers.add(provider);
+  providers().add(provider);
 }
 
 /** Aggregate captures from every fake upstream started in this process. */
 export function aggregateCapturedTelemetry(): CapturedTelemetry {
   const aggregate = emptyCapturedTelemetry();
-  for (const provider of providers) {
+  for (const provider of providers()) {
     const captured = provider.captured();
     aggregate.spans.push(...captured.spans);
     aggregate.logs.push(...captured.logs);
@@ -141,10 +171,11 @@ export function aggregateCapturedTelemetry(): CapturedTelemetry {
  * Open upstreams keep running with empty captures.
  */
 export function clearAllCapturedTelemetry(): void {
-  for (const provider of [...providers]) {
+  const registered = providers();
+  for (const provider of [...registered]) {
     provider.clear();
     if (provider.closed) {
-      providers.delete(provider);
+      registered.delete(provider);
     }
   }
 }
@@ -189,8 +220,35 @@ function attributesMatch(actual: Attributes, expected: Attributes | undefined): 
   return Object.entries(expected).every(([key, value]) => deepEqual(actual[key], value));
 }
 
+/**
+ * Failure messages end up in CI logs, so captured values are never
+ * echoed verbatim: each value runs through the built-in value
+ * redaction (credential patterns, emails, URL queries) and is
+ * truncated, and the list itself is capped. A secret that leaked
+ * into a span name or log message must not leak again through the
+ * assertion that was supposed to catch it.
+ */
+const PREVIEW_MAX_LENGTH = 80;
+const PREVIEW_MAX_ITEMS = 10;
+
+function previewValue(value: string): string {
+  const redacted = redactString(value);
+  return redacted.length <= PREVIEW_MAX_LENGTH
+    ? redacted
+    : `${redacted.slice(0, PREVIEW_MAX_LENGTH - 1)}…`;
+}
+
 function describeAvailable(values: string[]): string {
-  return values.length === 0 ? '(none captured)' : values.join(', ');
+  if (values.length === 0) {
+    return '(none captured)';
+  }
+  const shown = values.slice(0, PREVIEW_MAX_ITEMS).map(previewValue);
+  const hidden = values.length - shown.length;
+  return shown.join(', ') + (hidden > 0 ? `, …and ${hidden} more` : '');
+}
+
+function previewAttributes(attributes: Attributes): string {
+  return previewValue(JSON.stringify(redactAttributes(attributes)));
 }
 
 /** All captured spans with the given name (or matching the predicate). */
@@ -222,10 +280,10 @@ export function expectSpan(
   if (span === undefined) {
     const names = resolveCaptured(source).spans.map((entry) => entry.name);
     throw new Error(
-      `expected a captured span named "${name}"` +
+      `expected a captured span named "${previewValue(name)}"` +
         (options.attributes === undefined
           ? ''
-          : ` with attributes ${JSON.stringify(options.attributes)}`) +
+          : ` with attributes ${previewAttributes(options.attributes)}`) +
         `; captured spans: ${describeAvailable(names)}`,
     );
   }
@@ -244,7 +302,11 @@ export function expectLog(
   if (record === undefined) {
     const messages = resolveCaptured(source).logs.map((entry) => entry.message);
     throw new Error(
-      `expected a captured log record "${message}"; captured logs: ${describeAvailable(messages)}`,
+      `expected a captured log record "${previewValue(message)}"` +
+        (options.attributes === undefined
+          ? ''
+          : ` with attributes ${previewAttributes(options.attributes)}`) +
+        `; captured logs: ${describeAvailable(messages)}`,
     );
   }
   return record;
@@ -263,7 +325,8 @@ export function expectEvent(
   if (record === undefined) {
     const names = resolveCaptured(source).events.map((entry) => entry.eventName ?? entry.message);
     throw new Error(
-      `expected a captured event "${eventName}"; captured events: ${describeAvailable(names)}`,
+      `expected a captured event "${previewValue(eventName)}"; ` +
+        `captured events: ${describeAvailable(names)}`,
     );
   }
   return record;
@@ -281,23 +344,61 @@ export function expectMetric(
   if (metric === undefined) {
     const names = resolveCaptured(source).metrics.map((entry) => entry.name);
     throw new Error(
-      `expected a captured metric "${name}"; captured metrics: ${describeAvailable(names)}`,
+      `expected a captured metric "${previewValue(name)}"; ` +
+        `captured metrics: ${describeAvailable(names)}`,
     );
   }
   return metric;
 }
 
 /**
- * Assert a secret string appears nowhere in the captured telemetry
- * (attributes, messages, resource attributes — everything). The
- * failure message never echoes the secret itself.
+ * Recursive search over decoded values: every string (keys included)
+ * in the captured records is checked as-is. Searching the decoded
+ * values — not a JSON serialization — is what catches secrets
+ * containing quotes, backslashes, or control characters, which JSON
+ * escaping would disguise from a substring search over serialized
+ * text (a false pass). Cycle-safe.
+ */
+function containsSecret(value: unknown, secret: string, seen: Set<object>): boolean {
+  if (typeof value === 'string') {
+    return value.includes(secret);
+  }
+  if (typeof value !== 'object' || value === null || seen.has(value)) {
+    return false;
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.some((entry) => containsSecret(entry, secret, seen));
+    }
+    return Object.entries(value).some(
+      ([key, entry]) => key.includes(secret) || containsSecret(entry, secret, seen),
+    );
+  } finally {
+    seen.delete(value);
+  }
+}
+
+/**
+ * Assert a secret string appears nowhere in the captured telemetry:
+ * span/log/metric/event names, messages, attributes (record,
+ * resource, and instrumentation-scope), span events and links,
+ * tracestate, and — when the source is a fake upstream — the
+ * captured requests, including their headers and paths. Pass the
+ * upstream itself (not `getCapturedTelemetry()`, which aggregates
+ * records only) to cover request headers. The failure message never
+ * echoes the secret itself.
  */
 export function expectNoSecretInCapturedTelemetry(source: CapturedSource, secret: string): void {
   if (secret.length === 0) {
     throw new Error('expectNoSecretInCapturedTelemetry requires a non-empty secret');
   }
-  const serialized = JSON.stringify(resolveCaptured(source));
-  if (serialized.includes(secret)) {
+  const seen = new Set<object>();
+  const requests = (source as { requests?: unknown }).requests;
+  if (
+    containsSecret(resolveCaptured(source), secret, seen) ||
+    (requests !== undefined && containsSecret(requests, secret, seen))
+  ) {
     throw new Error(
       'captured telemetry contains a secret value that must have been redacted before export',
     );

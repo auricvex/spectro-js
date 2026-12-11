@@ -37,6 +37,7 @@ function decodeMetricDataPoint(
     value: singular ?? sum ?? count ?? 0,
     attributes: decodeAttributes(point['attributes']),
     resourceAttributes: info.resourceAttributes,
+    scopeAttributes: info.scopeAttributes,
   };
   const description = asString(metric['description']);
   if (description !== undefined) {

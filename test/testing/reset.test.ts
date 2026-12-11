@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { warnUnknownConfigKeys } from '../../src/core/config.js';
 import { DiagnosticsStore } from '../../src/core/diagnostics.js';
 import { logger, traced } from '../../src/core/dispatch.js';
 import {
@@ -12,6 +13,7 @@ import {
   transitionInstanceState,
 } from '../../src/core/lifecycle.js';
 import {
+  clearCapturedTelemetry,
   diagnosticsSnapshot,
   type FakeUpstream,
   getCapturedTelemetry,
@@ -146,6 +148,91 @@ describe('testing/resetSpectroForTests', () => {
     expect(decideInit(buildConfigIdentity({ serviceName: 'example-service' })).action).toBe(
       'create',
     );
+  });
+
+  it('clears warn-once state so warnings fire again after reset', async () => {
+    const warnings: string[] = [];
+    const warn = (message: string) => warnings.push(message);
+    warnUnknownConfigKeys({ resetProbeKey: 1 }, [], { warn });
+    warnUnknownConfigKeys({ resetProbeKey: 1 }, [], { warn });
+    expect(warnings).toHaveLength(1);
+
+    await resetSpectroForTests();
+
+    warnUnknownConfigKeys({ resetProbeKey: 1 }, [], { warn });
+    expect(warnings).toHaveLength(2);
+  });
+
+  it('clears runtime internals published under Symbol.for slots', async () => {
+    // Simulates a runtime entry (another module copy) that keeps
+    // node internals / warn-once / capture-sink state on globalThis.
+    // Reset must clear it without importing the node entry.
+    const registry = globalThis as Record<symbol, unknown>;
+    const internalsKey = Symbol.for('@auricvex/spectro/node-internals');
+    const sinkKey = Symbol.for('@auricvex/spectro/capture-sink');
+    const warnKey = Symbol.for('@auricvex/spectro/warn-once');
+    const warnOnce = new Set(['some warning']);
+    const captureSink = new Map([['span', 1]]);
+    let resetCalls = 0;
+    registry[internalsKey] = { warnOnce, captureSink };
+    registry[sinkKey] = ['captured'];
+    registry[warnKey] = () => {
+      resetCalls += 1;
+    };
+    try {
+      await resetSpectroForTests();
+      expect(warnOnce.size).toBe(0);
+      expect(captureSink.size).toBe(0);
+      expect(registry[sinkKey]).toEqual([]);
+      expect(resetCalls).toBe(1);
+    } finally {
+      delete registry[internalsKey];
+      delete registry[sinkKey];
+      delete registry[warnKey];
+    }
+  });
+
+  it('captured-provider registry is shared via Symbol.for across copies', async () => {
+    const registry = globalThis as Record<symbol, unknown>;
+    const key = Symbol.for('@auricvex/spectro/testing/captured-providers');
+    const shared = new Set<unknown>();
+    registry[key] = shared;
+    let providerCleared = false;
+    const foreignProvider = {
+      captured: () => ({
+        spans: [],
+        logs: [
+          {
+            level: 'info',
+            message: 'from another copy',
+            attributes: {},
+            resourceAttributes: {},
+            scopeAttributes: {},
+          },
+        ],
+        metrics: [],
+        events: [],
+      }),
+      clear: () => {
+        providerCleared = true;
+      },
+      closed: false,
+    };
+    shared.add(foreignProvider);
+    try {
+      // A provider registered by "another copy" is aggregated here…
+      expect(getCapturedTelemetry().logs.map((log) => log.message)).toContain('from another copy');
+      // …an upstream started here registers into the same set…
+      upstream = await startFakeUpstream();
+      expect(shared.size).toBe(2);
+      // …and clearing reaches both.
+      clearCapturedTelemetry();
+      expect(providerCleared).toBe(true);
+    } finally {
+      await upstream?.close();
+      upstream = undefined;
+      delete registry[key];
+    }
   });
 
   it('clears captured telemetry, including anything flushed by shutdown', async () => {

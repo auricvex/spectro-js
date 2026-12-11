@@ -54,13 +54,19 @@ function decodeSpan(raw: unknown, info: ScopeInfo): CapturedSpan {
     }),
     links: asArray(span['links'], 'span.links').map((entry) => {
       const link = asRecord(entry, 'span link');
-      return {
+      const decoded: CapturedSpan['links'][number] = {
         traceId: normalizeId(link['traceId'], 16),
         spanId: normalizeId(link['spanId'], 8),
         attributes: decodeAttributes(link['attributes']),
       };
+      const linkTraceState = asString(link['traceState']);
+      if (linkTraceState !== undefined) {
+        decoded.traceState = linkTraceState;
+      }
+      return decoded;
     }),
     resourceAttributes: info.resourceAttributes,
+    scopeAttributes: info.scopeAttributes,
   };
   const parentSpanId = normalizeId(span['parentSpanId'], 8);
   if (parentSpanId.length > 0) {
@@ -77,6 +83,10 @@ function decodeSpan(raw: unknown, info: ScopeInfo): CapturedSpan {
     if (message !== undefined) {
       captured.status.message = message;
     }
+  }
+  const traceState = asString(span['traceState']);
+  if (traceState !== undefined) {
+    captured.traceState = traceState;
   }
   const start = asInt64String(span['startTimeUnixNano']);
   if (start !== undefined) {
@@ -197,6 +207,7 @@ function decodeLogRecord(
     message: typeof body === 'string' ? body : body === null ? '' : JSON.stringify(body),
     attributes,
     resourceAttributes: info.resourceAttributes,
+    scopeAttributes: info.scopeAttributes,
   };
   const traceId = normalizeId(log['traceId'], 16);
   if (traceId.length > 0 && !isZeroId(traceId)) {

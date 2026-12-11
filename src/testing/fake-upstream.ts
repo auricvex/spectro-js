@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { gunzipSync } from 'node:zlib';
 
+import { isSensitiveKey } from '../core/redaction.js';
 import type { CapturedTelemetry } from './captured.js';
 import { emptyCapturedTelemetry, registerCapturedProvider } from './captured.js';
 import { decodeOtlpPayload } from './otlp.js';
@@ -13,8 +14,11 @@ import { decodeOtlpPayload } from './otlp.js';
  *
  * This is deliberately black-box: point `init({ endpoint: upstream.url })`
  * at it and assertions cover sampling, redaction, batching, and the
- * wire format together. It depends on no spectro internals, so it
- * works the same against any OTLP/JSON exporter.
+ * wire format together. Decoding depends on no spectro internals, so
+ * it works the same against any OTLP/JSON exporter; the one shared
+ * piece is header redaction, which reuses core's tokenized
+ * sensitive-key matching so a credential header is recognised here
+ * exactly as it would be in telemetry attributes.
  *
  * Node.js only. Test-only: production code must not import
  * `@auricvex/spectro/testing`.
@@ -53,7 +57,12 @@ export interface FakeUpstreamOptions {
   response?: FakeUpstreamResponse;
   /** Called after each request is recorded (and decoded, if possible). */
   onRequest?: (request: CapturedRequest, captured: CapturedTelemetry) => void;
-  /** Maximum accepted wire body size. Default 16 MiB; larger gets `413`. */
+  /**
+   * Maximum accepted body size, on the wire and after gzip
+   * decompression. Default 16 MiB; a larger wire body gets `413`
+   * (reading stops at the cap, it is not drained), and a gzip body
+   * that expands past the cap is rejected undecodable.
+   */
   maxBodyBytes?: number;
 }
 
@@ -98,13 +107,17 @@ export interface FakeUpstream {
   close(): Promise<void>;
 }
 
-const SENSITIVE_HEADERS = new Set([
-  'authorization',
-  'proxy-authorization',
-  'cookie',
-  'x-api-key',
-  'api-key',
-]);
+/**
+ * Credential-bearing headers are captured as `[REDACTED]`, never in
+ * the clear — a custom header such as `x-auth-token` is exactly as
+ * sensitive as `authorization`. Matching is core's tokenized
+ * `isSensitiveKey` (the same rule attribute redaction uses), so
+ * separator/camelCase variants are covered while lookalikes such as
+ * `x-author` stay readable. `set-cookie` is listed explicitly:
+ * tokenized matching sees `set` + `cookie` and already matches, but
+ * the credential intent is worth stating.
+ */
+const SENSITIVE_HEADERS = new Set(['set-cookie']);
 
 function sanitizeHeaders(headers: IncomingMessage['headers']): Record<string, string> {
   const sanitized: Record<string, string> = {};
@@ -112,13 +125,19 @@ function sanitizeHeaders(headers: IncomingMessage['headers']): Record<string, st
     if (value === undefined) {
       continue;
     }
-    sanitized[name] = SENSITIVE_HEADERS.has(name.toLowerCase())
-      ? '[REDACTED]'
-      : Array.isArray(value)
-        ? value.join(', ')
-        : value;
+    sanitized[name] =
+      SENSITIVE_HEADERS.has(name.toLowerCase()) || isSensitiveKey(name)
+        ? '[REDACTED]'
+        : Array.isArray(value)
+          ? value.join(', ')
+          : value;
   }
   return sanitized;
+}
+
+/** Deep snapshot: mutating a returned record cannot corrupt the capture. */
+function snapshot<T>(value: T): T {
+  return structuredClone(value);
 }
 
 function signalForPath(pathname: string): FakeUpstreamSignal {
@@ -149,7 +168,11 @@ class FakeUpstreamImpl implements FakeUpstream {
   constructor(server: Server, port: number, options: FakeUpstreamOptions) {
     this.#server = server;
     this.port = port;
-    this.url = `http://${options.host ?? '127.0.0.1'}:${port}`;
+    const host = options.host ?? '127.0.0.1';
+    // IPv6 literals need brackets in a URL (`http://[::1]:4318`);
+    // an already-bracketed host is left as given.
+    const urlHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+    this.url = `http://${urlHost}:${port}`;
     this.#options = options;
     this.#response = options.response;
   }
@@ -159,32 +182,27 @@ class FakeUpstreamImpl implements FakeUpstream {
   }
 
   get requests(): CapturedRequest[] {
-    return [...this.#requests];
+    return snapshot(this.#requests);
   }
 
   get spans(): CapturedTelemetry['spans'] {
-    return [...this.#captured.spans];
+    return snapshot(this.#captured.spans);
   }
 
   get logs(): CapturedTelemetry['logs'] {
-    return [...this.#captured.logs];
+    return snapshot(this.#captured.logs);
   }
 
   get metrics(): CapturedTelemetry['metrics'] {
-    return [...this.#captured.metrics];
+    return snapshot(this.#captured.metrics);
   }
 
   get events(): CapturedTelemetry['events'] {
-    return [...this.#captured.events];
+    return snapshot(this.#captured.events);
   }
 
   captured(): CapturedTelemetry {
-    return {
-      spans: [...this.#captured.spans],
-      logs: [...this.#captured.logs],
-      metrics: [...this.#captured.metrics],
-      events: [...this.#captured.events],
-    };
+    return snapshot(this.#captured);
   }
 
   clear(): void {
@@ -232,22 +250,47 @@ class FakeUpstreamImpl implements FakeUpstream {
     });
   }
 
-  /** Handle one HTTP request. Called by the server listener. */
-  async handle(request: IncomingMessage): Promise<FakeUpstreamResponse> {
+  /**
+   * Handle one HTTP request. Called by the server listener.
+   * `closeConnection` asks the listener to drop the socket after the
+   * response is written: an oversized body is abandoned unread, so
+   * the connection cannot be reused for a next request.
+   */
+  async handle(
+    request: IncomingMessage,
+  ): Promise<FakeUpstreamResponse & { closeConnection?: boolean }> {
     const pathname = new URL(request.url ?? '/', this.url).pathname;
     const signal = signalForPath(pathname);
     const maxBodyBytes = this.#options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
     const chunks: Buffer[] = [];
     let bodyBytes = 0;
     let oversized = false;
-    for await (const chunk of request) {
-      const buffer = chunk as Buffer;
-      bodyBytes += buffer.length;
-      if (bodyBytes > maxBodyBytes) {
-        oversized = true;
-        continue;
+    // The cap is enforced while reading, not after buffering: once
+    // the body crosses it, reading stops (the remainder is never
+    // drained or counted) and the caller answers 413 and closes the
+    // connection. A declared Content-Length past the cap is refused
+    // before a single byte is read.
+    const declaredLength = Number(request.headers['content-length']);
+    if (Number.isFinite(declaredLength) && declaredLength > maxBodyBytes) {
+      oversized = true;
+      bodyBytes = declaredLength;
+      request.pause();
+    } else {
+      const iterator = request[Symbol.asyncIterator]();
+      for (;;) {
+        const next = await iterator.next();
+        if (next.done === true) {
+          break;
+        }
+        const buffer = next.value as Buffer;
+        bodyBytes += buffer.length;
+        if (bodyBytes > maxBodyBytes) {
+          oversized = true;
+          request.pause();
+          break;
+        }
+        chunks.push(buffer);
       }
-      chunks.push(buffer);
     }
 
     const capturedRequest: CapturedRequest = {
@@ -259,10 +302,14 @@ class FakeUpstreamImpl implements FakeUpstream {
       receivedAt: new Date(),
     };
 
-    let response: FakeUpstreamResponse;
+    let response: FakeUpstreamResponse & { closeConnection?: boolean };
     if (oversized) {
       capturedRequest.parseError = `body exceeded ${maxBodyBytes} bytes`;
-      response = { status: 413, body: '{"error":"payload too large"}' };
+      response = {
+        status: 413,
+        body: '{"error":"payload too large"}',
+        closeConnection: true,
+      };
     } else if (signal === 'unknown' || request.method !== 'POST') {
       response = { status: 404, body: '{"error":"not an OTLP signal path"}' };
     } else {
@@ -271,7 +318,9 @@ class FakeUpstreamImpl implements FakeUpstream {
 
     this.#requests.push(capturedRequest);
     try {
-      this.#options.onRequest?.(capturedRequest, this.captured());
+      // The callback gets snapshots: mutating them must not rewrite
+      // what was captured.
+      this.#options.onRequest?.(snapshot(capturedRequest), this.captured());
     } catch {
       // A throwing test callback must not break the exporter under test.
     }
@@ -290,20 +339,43 @@ class FakeUpstreamImpl implements FakeUpstream {
         'protobuf payloads are not decoded by the fake upstream (spectro exports OTLP/JSON)';
       return { status: 415, body: '{"error":"protobuf not supported by fake upstream"}' };
     }
+    const maxBodyBytes = this.#options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+    let text: string;
     try {
       const encoding = request.headers['content-encoding'] ?? '';
-      const text = encoding.includes('gzip')
-        ? gunzipSync(body).toString('utf8')
+      // Bounded decompression: a small gzip body must not expand
+      // without limit (zip bomb). The decompressed cap is the same
+      // maxBodyBytes as the wire cap.
+      text = encoding.includes('gzip')
+        ? gunzipSync(body, { maxOutputLength: maxBodyBytes }).toString('utf8')
         : body.toString('utf8');
-      const payload: unknown = text.trim().length === 0 ? {} : JSON.parse(text);
+    } catch {
+      capturedRequest.parseError = 'gzip body could not be decompressed within the size limit';
+      return { status: 400, body: '{"error":"undecodable OTLP/JSON payload"}' };
+    }
+    let payload: unknown;
+    try {
+      payload = text.trim().length === 0 ? {} : JSON.parse(text);
+    } catch {
+      // Sanitized: JSON.parse errors can quote a fragment of the
+      // body, and the body is exactly where a leaked secret would
+      // be. The parseError must never echo it.
+      capturedRequest.parseError = 'body is not valid JSON';
+      return { status: 400, body: '{"error":"undecodable OTLP/JSON payload"}' };
+    }
+    try {
       const decoded = decodeOtlpPayload(signal, payload);
       this.#captured.spans.push(...decoded.spans);
       this.#captured.logs.push(...decoded.logs);
       this.#captured.metrics.push(...decoded.metrics);
       this.#captured.events.push(...decoded.events);
     } catch (error) {
+      // Decoder errors name structural paths only (our own strings);
+      // anything else is replaced rather than echoed.
       capturedRequest.parseError =
-        error instanceof Error ? error.message : 'undecodable OTLP payload';
+        error instanceof Error && error.message.startsWith('OTLP payload:')
+          ? error.message
+          : 'undecodable OTLP payload';
       return { status: 400, body: '{"error":"undecodable OTLP/JSON payload"}' };
     }
     return this.#response ?? { status: 200, body: '{}' };
@@ -331,11 +403,19 @@ export async function startFakeUpstream(options: FakeUpstreamOptions = {}): Prom
         impl === undefined
           ? { status: 503, body: '{"error":"starting"}' }
           : await impl.handle(request);
+      const closeConnection = 'closeConnection' in result && result.closeConnection === true;
       response.writeHead(result.status, {
         'content-type': 'application/json',
         ...('headers' in result ? result.headers : undefined),
+        ...(closeConnection ? { connection: 'close' } : {}),
       });
-      response.end(result.body ?? '{}');
+      if (closeConnection) {
+        // The unread remainder of an oversized body is abandoned:
+        // answer first, then drop the socket so it cannot be reused.
+        response.end(result.body ?? '{}', () => request.destroy());
+      } else {
+        response.end(result.body ?? '{}');
+      }
     })().catch(() => {
       if (!response.headersSent) {
         response.writeHead(500, { 'content-type': 'application/json' });

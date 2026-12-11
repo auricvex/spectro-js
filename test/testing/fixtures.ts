@@ -12,13 +12,18 @@ export function tracesPayload(): unknown {
         },
         scopeSpans: [
           {
-            scope: { name: 'example-scope', version: '1.2.3' },
+            scope: {
+              name: 'example-scope',
+              version: '1.2.3',
+              attributes: [{ key: 'example.scope', value: { stringValue: 'traces' } }],
+            },
             spans: [
               {
                 traceId: TRACE_ID,
                 spanId: SPAN_ID,
                 parentSpanId: 'b9c7c989b97918e1',
                 name: 'example.operation',
+                traceState: 'example=state1',
                 kind: 2,
                 startTimeUnixNano: '1700000000000000000',
                 endTimeUnixNano: 1700000001000000000,
@@ -75,7 +80,10 @@ export function logsPayload(): unknown {
         },
         scopeLogs: [
           {
-            scope: { name: 'example-scope' },
+            scope: {
+              name: 'example-scope',
+              attributes: [{ key: 'example.scope', value: { stringValue: 'logs' } }],
+            },
             logRecords: [
               {
                 timeUnixNano: '1700000000000000000',
@@ -106,7 +114,10 @@ export function metricsPayload(): unknown {
         resource: { attributes: [] },
         scopeMetrics: [
           {
-            scope: { name: 'example-scope' },
+            scope: {
+              name: 'example-scope',
+              attributes: [{ key: 'example.scope', value: { stringValue: 'metrics' } }],
+            },
             metrics: [
               {
                 name: 'example.requests',
