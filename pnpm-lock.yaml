@@ -247,6 +247,15 @@ importers:
         specifier: ^5.1.2
         version: 5.1.2(@opentelemetry/api@1.10.0)(@types/node@24.19.5)(vite@8.4.2(@types/node@24.19.5)(yaml@2.9.1))
 
+  examples/node:
+    dependencies:
+      '@auricvex/spectro':
+        specifier: workspace:*
+        version: link:../..
+      '@opentelemetry/api':
+        specifier: 1.10.0
+        version: 1.10.0
+
 packages:
 
   '@andrewbranch/untar.js@1.0.4':

@@ -79,12 +79,19 @@ describe('testing/examples-node', () => {
     expect(output).not.toContain('example-secret-value');
   });
 
-  // The Node init() implementation lands in a parallel Phase 1 batch;
-  // in this branch it still throws not-yet-implemented, so the example
-  // cannot run end to end here. The coordinator must enable this
-  // smoke test after the Node batch merges: run
-  // `pnpm --filter @auricvex/spectro-example-node start` and assert
-  // exit code 0, received counts >= 1 span / >= 1 log, and the
-  // redaction line in stdout.
-  it.todo('example smoke against fake upstream (enable after Node init merges)');
+  it('example smoke against fake upstream: exit 0, telemetry received, redaction proven', () => {
+    const env = { ...process.env };
+    for (const name of Object.keys(env)) {
+      if (name.startsWith('OTEL_')) delete env[name];
+    }
+    const output = execFileSync('pnpm', ['--filter', '@auricvex/spectro-example-node', 'start'], {
+      encoding: 'utf8',
+      env,
+      timeout: 55_000,
+    });
+    expect(output).toMatch(/received [1-9]\d* span\(s\), [1-9]\d* log\(s\)/);
+    expect(output).toContain('secret and email attributes arrived redacted');
+    expect(output).toContain('exportFailures=0');
+    expect(output).not.toContain('example-secret-value');
+  }, 60_000);
 });
