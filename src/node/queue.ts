@@ -95,7 +95,9 @@ export class BoundedBatchQueue<T> {
    */
   flush(): Promise<void> {
     if (this.#draining !== undefined) {
-      return this.#draining;
+      // Coalesce, but records enqueued after the current drain's
+      // last check must not wait for the batch timer.
+      return this.#draining.then(() => (this.#queue.length > 0 ? this.flush() : undefined));
     }
     if (this.#timer !== undefined) {
       clearTimeout(this.#timer);
