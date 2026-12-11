@@ -23,9 +23,12 @@ publishing (OIDC) with provenance; there is no long-lived npm token.
 ## Toolchain
 
 - Node.js `>=22.15.0` (CI pins `22.15.0` and `24.24.0` exactly).
-  Note: tsdown requires Node `^22.18.0 || ^24.11.0`, so building runs
-  on the current LTS; the `22.15.0` floor is verified by running the
-  test suite and a clean-consumer install of the built tarball.
+  Note: tsdown declares Node `^22.18.0 || ^24.11.0`; the `unrun`
+  devDependency lets it load its TypeScript config on the `22.15.0`
+  floor too, so the test suite (including the example smoke test,
+  which builds first) and a clean-consumer install of the built
+  tarball all verify the floor. Release packaging builds on the
+  current LTS.
 - pnpm via Corepack (`packageManager` in `package.json`):
   `corepack enable`, then `pnpm install`.
 - TypeScript strict mode (`strict`, `noUncheckedIndexedAccess`,

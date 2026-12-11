@@ -64,9 +64,16 @@ async function runChild(mode: string, endpoint: string): Promise<ChildResult> {
     writeFileSync(join(dir, 'loader.mjs'), LOADER);
     const entryUrl = new URL('../../src/node/index.ts', import.meta.url).href;
     writeFileSync(join(dir, 'child.mjs'), childScript(entryUrl));
-    const child = spawn(process.execPath, [join(dir, 'child.mjs'), mode, endpoint], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    // --experimental-strip-types: type stripping is unflagged only
+    // from Node 22.18; the supported floor is 22.15, where the flag
+    // is required (and harmless on newer Node).
+    const child = spawn(
+      process.execPath,
+      ['--experimental-strip-types', join(dir, 'child.mjs'), mode, endpoint],
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (chunk: Buffer) => {
