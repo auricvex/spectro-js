@@ -1,0 +1,169 @@
+name: Bootstrap npm package
+
+# One-time, manual bootstrap of a brand-new npm package.
+#
+# npm Trusted Publishing (release.yml) can only be configured on a
+# package that already exists on npm, so the very first publish cannot
+# use OIDC. This workflow publishes the 0.0.0 placeholder exactly
+# once, using a short-lived npm token supplied ONLY as the repository
+# secret NPM_BOOTSTRAP_TOKEN. The token must never be a workflow
+# input: dispatch inputs are not secret and are visible in the run UI
+# and API. After bootstrapping, configure the Trusted Publisher on
+# npmjs.com, then DELETE the secret and REVOKE the token (see
+# CONTRIBUTING.md "Releases"). Every later release goes through
+# release.yml. The package bootstrapped here is @auricvex/spectro;
+# this is a maintainer-manual, one-time step.
+on:
+  workflow_dispatch:
+    inputs:
+      package_name:
+        description: "Type @auricvex/spectro to confirm"
+        required: true
+        type: string
+      dry_run:
+        description: "Dry run only (guards + full gate + npm publish --dry-run)"
+        type: boolean
+        default: false
+
+# Read-only: bootstrap creates no tag and no GitHub Release.
+permissions:
+  contents: read
+
+concurrency:
+  group: bootstrap-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  bootstrap:
+    name: Bootstrap 0.0.0 placeholder on npm
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          node-version: "24.24.0"
+      - name: Pin npm
+        run: |
+          npm install -g npm@12.2.3
+          node --version
+          npm --version
+
+      - name: Guards
+        id: meta
+        env:
+          CONFIRMATION: ${{ inputs.package_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          # Presence check only; the value is never printed. The real
+          # publish step receives it again via its own env.
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_BOOTSTRAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          NAME="$(node -p "require('./package.json').name")"
+          VERSION="$(node -p "require('./package.json').version")"
+
+          if [ "$CONFIRMATION" != "$NAME" ]; then
+            echo "::error::Confirmation '$CONFIRMATION' does not match package.json name '$NAME'. Aborting."
+            exit 1
+          fi
+
+          if [ "$VERSION" != "0.0.0" ]; then
+            echo "::error::Bootstrap publishes the 0.0.0 placeholder only, but package.json version is $VERSION."
+            echo "Set version back to 0.0.0, bootstrap, configure Trusted Publishing, then bump for the first real release."
+            exit 1
+          fi
+
+          # A template repository must never publish. A dry run is a
+          # rehearsal that cannot publish, so it is allowed there.
+          if [ "$DRY_RUN" != "true" ]; then
+            case "$GITHUB_REPOSITORY" in
+              *-template)
+                echo "::error::Refusing to bootstrap-publish from a *-template repository."
+                exit 1
+                ;;
+            esac
+            if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+              echo "::error::Repository secret NPM_BOOTSTRAP_TOKEN is missing or empty."
+              echo "Create a short-lived npm granular token (read-write, shortest expiry, bypass 2FA),"
+              echo "store it ONLY as the NPM_BOOTSTRAP_TOKEN repository secret (never as a workflow input),"
+              echo "then dispatch again. Delete the secret and revoke the token right after bootstrapping."
+              exit 1
+            fi
+          fi
+
+          # The package must not exist yet: bootstrap is only for
+          # creating it so Trusted Publishing can be configured.
+          ENCODED="$(node -p "encodeURIComponent(process.argv[1])" "$NAME")"
+          HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/$ENCODED")"
+          case "$HTTP_CODE" in
+            404)
+              echo "$NAME does not exist on npm yet; bootstrap may proceed."
+              ;;
+            200)
+              if [ "$DRY_RUN" = "true" ]; then
+                echo "::warning::$NAME already exists on npm; a real bootstrap run would abort here."
+                echo "Dry run continues as a rehearsal and publishes nothing."
+              else
+                echo "::error::$NAME already exists on npm; bootstrap is only for creating a new package."
+                echo "Configure the Trusted Publisher on npmjs.com and release by pushing a vX.Y.Z tag instead."
+                exit 1
+              fi
+              ;;
+            *)
+              if [ "$DRY_RUN" = "true" ]; then
+                echo "::warning::npm registry check returned HTTP $HTTP_CODE; a real run would abort. Dry run continues."
+              else
+                echo "::error::npm registry check for $NAME returned HTTP $HTTP_CODE; aborting without publishing."
+                exit 1
+              fi
+              ;;
+          esac
+
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
+          echo "Bootstrapping $NAME@$VERSION (dry_run=$DRY_RUN)"
+
+      - name: Full gate
+        run: |
+          pnpm check
+          pnpm test
+          pnpm package
+
+      - name: Publish 0.0.0 placeholder to npm
+        if: steps.meta.outputs.dry_run != 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_BOOTSTRAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          # npm reads the token from the environment via this
+          # placeholder; the secret value itself is never written to
+          # disk, echoed, or passed as a command-line argument.
+          printf '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n' > "$HOME/.npmrc"
+          chmod 600 "$HOME/.npmrc"
+          # --provenance=false: provenance is generated by the OIDC
+          # release workflow, not by this one-time token publish.
+          # --tag bootstrap: the placeholder must not become `latest`;
+          # the first real release takes that tag via release.yml.
+          npm publish --provenance=false --access public --tag bootstrap
+
+      - name: Dry-run publish rehearsal
+        if: steps.meta.outputs.dry_run == 'true'
+        run: |
+          set -euo pipefail
+          unset NODE_AUTH_TOKEN
+          npm publish --dry-run --provenance=false --access public --tag bootstrap
+          echo "Dry run OK. Nothing was published."
+
+      - name: Next steps
+        if: steps.meta.outputs.dry_run != 'true'
+        env:
+          NAME: ${{ steps.meta.outputs.name }}
+        run: |
+          echo "Bootstrapped $NAME@0.0.0 on npm. Now, in order:"
+          echo "  1. npmjs.com -> $NAME -> Settings -> Trusted Publisher -> GitHub Actions"
+          echo "     (this repository, workflow filename release.yml)"
+          echo "  2. DELETE the NPM_BOOTSTRAP_TOKEN repository secret."
+          echo "  3. REVOKE the npm token."
+          echo "  4. Bump version, date the changelog section, merge, push tag vX.Y.Z"
+          echo "     for the first real release via Trusted Publishing."

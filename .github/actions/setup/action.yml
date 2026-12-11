@@ -1,0 +1,36 @@
+name: Setup pnpm and Node
+description: >-
+  Install pnpm (version from the packageManager field via
+  pnpm/action-setup; Corepack no longer ships with Node 25+), set up
+  Node, restore the pnpm store cache, and install with a frozen
+  lockfile. The cache is saved only from main, so pull requests can
+  read it but never poison or bloat it.
+inputs:
+  node-version:
+    description: Node.js version to set up
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: pnpm/action-setup@v6
+    - uses: actions/setup-node@v7
+      with:
+        node-version: ${{ inputs.node-version }}
+    - name: Get pnpm store path
+      id: store
+      shell: bash
+      run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache/restore@v6
+      id: cache
+      with:
+        path: ${{ steps.store.outputs.path }}
+        key: ${{ runner.os }}-pnpm-${{ hashFiles('pnpm-lock.yaml') }}
+        restore-keys: ${{ runner.os }}-pnpm-
+    - name: Install dependencies
+      shell: bash
+      run: pnpm install --frozen-lockfile
+    - uses: actions/cache/save@v6
+      if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+      with:
+        path: ${{ steps.store.outputs.path }}
+        key: ${{ runner.os }}-pnpm-${{ hashFiles('pnpm-lock.yaml') }}

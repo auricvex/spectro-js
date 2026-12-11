@@ -1,5 +1,11 @@
 name: E2E
 
+# Spectro-specific workflow with no template counterpart: the
+# SvelteKit example apps exercised in three real browsers. Setup,
+# caching, concurrency, and timeouts follow the template discipline:
+# the shared setup action (pnpm store cache saved only from main) and
+# the Playwright browser cache likewise restored everywhere but saved
+# only from main.
 on:
   push:
     branches: [main]
@@ -10,42 +16,43 @@ permissions:
 
 concurrency:
   group: e2e-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   e2e:
     name: E2E sample app (${{ matrix.browser }}, Node 24.24.0)
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # Node is pinned exactly (spec 14.1). The e2e matrix runs on the
-    # current LTS only: the 22.15.0 floor is covered by the check,
-    # test, and package workflows, and tripling the browser matrix
-    # per Node version buys no browser-behaviour evidence.
+    # Node is pinned exactly. The e2e matrix runs on the current LTS
+    # only: the 22.15.0 floor is covered by the CI check, test, and
+    # consumer jobs, and tripling the browser matrix per Node version
+    # buys no browser-behaviour evidence.
     strategy:
       fail-fast: false
       matrix:
         browser: [chromium, firefox, webkit]
     steps:
       - uses: actions/checkout@v7
-      - name: Enable Corepack (pnpm from packageManager field)
-        run: corepack enable
-      - uses: actions/setup-node@v7
+      - uses: ./.github/actions/setup
         with:
           node-version: "24.24.0"
-          cache: pnpm
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
       - name: Resolve Playwright version
         id: playwright
         run: echo "version=$(pnpm exec playwright --version | awk '{print $2}')" >> "$GITHUB_OUTPUT"
-      - name: Cache Playwright browsers
+      - name: Restore Playwright browser cache
         id: playwright-cache
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-${{ matrix.browser }}
       - name: Install Playwright browser and system dependencies
         run: pnpm exec playwright install --with-deps ${{ matrix.browser }}
+      - name: Save Playwright browser cache
+        if: github.ref == 'refs/heads/main' && steps.playwright-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-${{ matrix.browser }}
       - name: Build library and example variants
         run: node scripts/build-e2e.mjs
       - name: Typecheck examples (Kit 3 and Kit 2, incl. sequence type fixture)
