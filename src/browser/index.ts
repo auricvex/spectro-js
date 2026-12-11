@@ -12,7 +12,12 @@
 import { buildConfigIdentity, decideInit, getActiveInstance } from '../core/lifecycle.js';
 import type { SpectroGuard } from '../types.js';
 import { SpectroConfigError } from '../types.js';
-import { type BrowserConfig, browserWarnOnce, resolveBrowserConfig } from './config.js';
+import {
+  type BrowserConfig,
+  browserWarnOnce,
+  evaluateEnabledFunction,
+  resolveBrowserConfig,
+} from './config.js';
 import { BrowserInstance } from './instance.js';
 
 export { captureException, diagnostics, logger, traced } from '../core/dispatch.js';
@@ -47,7 +52,9 @@ export function init(config: BrowserConfig): SpectroGuard {
       '@auricvex/spectro/browser init() requires a browser; use @auricvex/spectro/node on the server',
     );
   }
-  const resolved = resolveBrowserConfig(config, window.location.origin, browserWarnOnce);
+  const resolved = resolveBrowserConfig(config, window.location.origin, browserWarnOnce, {
+    deferEnabledEvaluation: true,
+  });
   const decision = decideInit(buildConfigIdentity(resolved.identitySource));
   if (decision.action === 'return-existing') {
     decision.record.diagnostics?.increment('initIgnored');
@@ -58,6 +65,9 @@ export function init(config: BrowserConfig): SpectroGuard {
       );
     }
     return decision.record.guard;
+  }
+  if (typeof config.enabled === 'function') {
+    resolved.enabled = evaluateEnabledFunction(config.enabled);
   }
   return new BrowserInstance(resolved, browserWarnOnce);
 }

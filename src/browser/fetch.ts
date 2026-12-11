@@ -27,8 +27,12 @@ export interface FetchHost {
 
 const WRAPPER_MARK = Symbol.for('@auricvex/spectro/fetch-wrapper');
 
+interface FetchWrapperMark {
+  isActive: () => boolean;
+}
+
 interface MarkedFetch {
-  [WRAPPER_MARK]?: true;
+  [WRAPPER_MARK]?: FetchWrapperMark;
 }
 
 export class FetchInstrumentation {
@@ -36,6 +40,7 @@ export class FetchInstrumentation {
   #original: typeof fetch | undefined;
   #wrapper: typeof fetch | undefined;
   #active = false;
+  #wrapperToken = 0;
 
   constructor(host: FetchHost) {
     this.#host = host;
@@ -46,26 +51,41 @@ export class FetchInstrumentation {
   }
 
   install(): void {
-    if (this.#wrapper !== undefined) {
-      // Re-install after a revoke where another wrapper sits on top:
-      // re-enable the existing wrapper in the chain, never double-wrap.
+    if (this.#wrapper !== undefined && window.fetch === this.#wrapper) {
       this.#active = true;
-      if (window.fetch === this.#original) {
-        window.fetch = this.#wrapper;
-      }
+      return;
+    }
+    if (this.#wrapper !== undefined && window.fetch === this.#original) {
+      // Re-install after a revoke that restored the original.
+      this.#active = true;
+      window.fetch = this.#wrapper;
       return;
     }
     const current = window.fetch;
-    if ((current as MarkedFetch)[WRAPPER_MARK] === true) {
-      // A duplicate module copy already wrapped fetch; the instance
-      // registry should prevent this, but never double-wrap.
+    const mark = (current as MarkedFetch)[WRAPPER_MARK];
+    if (mark?.isActive()) {
+      // A duplicate module copy already wrapped fetch and is live;
+      // the instance registry should prevent this, but never
+      // double-wrap a live wrapper.
       return;
     }
+    // Either a first install, a re-grant where application code
+    // wrapped over (or replaced) spectro's wrapper, or a previous
+    // spectro wrapper left inactive in the chain by shutdown/reset.
+    // Wrap the current fetch; the token check in #handle makes any
+    // older spectro wrapper still in the chain a pure passthrough,
+    // so the chain can never double-instrument.
+    this.#wrapperToken += 1;
+    const token = this.#wrapperToken;
     this.#original = current;
     const original = current;
     const wrapper = ((input: RequestInfo | URL, init?: RequestInit): Promise<Response> =>
-      this.#handle(original, input, init)) as typeof fetch;
-    (wrapper as MarkedFetch)[WRAPPER_MARK] = true;
+      token === this.#wrapperToken
+        ? this.#handle(original, input, init)
+        : original.call(window, input, init)) as typeof fetch;
+    (wrapper as MarkedFetch)[WRAPPER_MARK] = {
+      isActive: () => this.#active && token === this.#wrapperToken,
+    };
     // Preserve fetch's own properties (preconnect etc.) where present.
     for (const key of Object.keys(current)) {
       try {
@@ -111,8 +131,23 @@ export class FetchInstrumentation {
     }
     for (const entry of this.#host.config.propagateTraceHeaderCorsUrls) {
       if (typeof entry === 'string') {
-        // A string entry matches an origin exactly or a URL prefix.
-        if (entry === url.origin || url.href.startsWith(entry)) {
+        // A string entry is an origin, optionally with a path
+        // prefix. It is parsed as a URL and matched on origin plus
+        // a path-segment boundary, never as a raw string prefix:
+        // 'https://api.example.com' must not match
+        // 'https://api.example.com.evil.example' or a userinfo
+        // lookalike such as 'https://api.example.com@evil.example'.
+        let allowed: URL;
+        try {
+          allowed = new URL(entry);
+        } catch {
+          continue;
+        }
+        if (allowed.origin !== url.origin) {
+          continue;
+        }
+        const prefix = allowed.pathname.replace(/\/+$/, '');
+        if (prefix === '' || url.pathname === prefix || url.pathname.startsWith(`${prefix}/`)) {
           return true;
         }
       } else {

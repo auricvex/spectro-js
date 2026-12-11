@@ -1,12 +1,9 @@
-import { context } from '@opentelemetry/api';
-import type { LoggerProvider } from '@opentelemetry/sdk-logs';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace';
 
 import type { DiagnosticsStore } from '../core/diagnostics.js';
 import { errorFingerprint, extractErrorInfo, redactStackTrace } from '../core/fingerprint.js';
 import type { RedactionOptions } from '../core/redaction.js';
 import type { Attributes } from '../types.js';
-import { SPECTRO_VERSION } from './instance-constants.js';
 import { FORCE_KEEP_ATTRIBUTE } from './processors.js';
 
 /**
@@ -23,12 +20,16 @@ import { FORCE_KEEP_ATTRIBUTE } from './processors.js';
 const MAX_DISTINCT_FINGERPRINTS = 20;
 const MAX_ERROR_EVENTS_PER_SESSION = 100;
 const DEDUPE_WINDOW_MILLIS = 10_000;
-const SEVERITY_ERROR = 17;
 
 export interface ErrorPipelineOptions {
   diagnostics: DiagnosticsStore;
   redaction: RedactionOptions;
-  loggerProvider: LoggerProvider;
+  /**
+   * Emit the force-kept error event through the host, which marks
+   * the emission as internal so application log records cannot
+   * forge the sampling bypass.
+   */
+  emitErrorEvent: (body: string, attributes: Attributes) => void;
   release: string | undefined;
   currentRoute: () => string;
 }
@@ -45,6 +46,12 @@ export class ErrorPipeline {
 
   constructor(options: ErrorPipelineOptions) {
     this.#options = options;
+  }
+
+  /** Forget fingerprints and counts (consent revoke). */
+  clear(): void {
+    this.#fingerprints.clear();
+    this.#eventsEmitted = 0;
   }
 
   /** Capture one error; errorsCaptured is counted by the caller. */
@@ -126,14 +133,6 @@ export class ErrorPipeline {
     if (this.#options.release !== undefined) {
       eventAttributes['spectro.release'] = this.#options.release;
     }
-    const logger = this.#options.loggerProvider.getLogger('@auricvex/spectro', SPECTRO_VERSION);
-    logger.emit({
-      severityNumber: SEVERITY_ERROR,
-      severityText: 'ERROR',
-      body: info.message,
-      eventName: 'spectro.browser.error',
-      attributes: eventAttributes,
-      context: context.active(),
-    });
+    this.#options.emitErrorEvent(info.message, eventAttributes);
   }
 }

@@ -69,8 +69,8 @@ export class BrowserInstance implements SpectroGuard {
   readonly #diagnostics = new DiagnosticsStore();
   readonly #warn: WarnFn;
   readonly #redaction: RedactionOptions;
-  readonly #sessionId: string;
-  readonly #sessionSampled: boolean;
+  #sessionId: string | undefined;
+  #sessionSampled = false;
   readonly #framed: boolean;
   #enabled: boolean;
   #state: 'active' | 'shutting-down' | 'shutdown' = 'active';
@@ -87,20 +87,29 @@ export class BrowserInstance implements SpectroGuard {
   #registeredGlobals: Array<() => void> = [];
   #errors: ErrorPipeline;
   #flushPromise: Promise<void> | undefined;
+  #internalEventName: string | undefined;
+  readonly #fetchSpans = new WeakSet<object>();
+  #spanProcessor: BrowserSpanProcessor | undefined;
   #shutdownPromise: Promise<void> | undefined;
   readonly #logger: Logger;
 
   constructor(config: ResolvedBrowserConfig, warn: WarnFn) {
     this.#config = config;
     this.#warn = warn;
-    this.#enabled = config.enabled;
-    this.#sessionId = loadSessionId();
-    this.#sessionSampled = isSessionSampled(this.#sessionId, config.samplingRatio);
     try {
       this.#framed = window.top !== window.self;
     } catch {
       this.#framed = true;
     }
+    // Iframes are not instrumented at all (spec 7.2): spectro runs
+    // in the top frame only, manual API included.
+    this.#enabled = config.enabled && !this.#framed;
+    if (this.#enabled) {
+      this.#ensureSession();
+    }
+    // While consent is off no session ID is created or persisted:
+    // pre-consent data must not exist (spec 7.4). The ID is loaded
+    // on grant, and sampling is decided then.
     this.#redaction = {
       redactEmail: config.redactEmail,
       diagnostics: this.#diagnostics,
@@ -132,6 +141,12 @@ export class BrowserInstance implements SpectroGuard {
       isEnabled: () => this.#enabled,
       isSessionSampled: () => this.#sessionSampled,
       correlationAttributes: () => this.#correlationAttributes(),
+      takeInternalEventName: () => {
+        const name = this.#internalEventName;
+        this.#internalEventName = undefined;
+        return name;
+      },
+      isFetchSpan: (span: ReadableSpan) => this.#fetchSpans.has(span),
       onErrorSpan: (span: ReadableSpan) => {
         // ErrorPipeline is constructed after the processors; span
         // completion cannot happen before init returns.
@@ -141,10 +156,11 @@ export class BrowserInstance implements SpectroGuard {
     const resource = resourceFromAttributes(
       resourceAttributes as Record<string, string | number | boolean>,
     );
+    this.#spanProcessor = new BrowserSpanProcessor(hooks);
     this.#tracerProvider = new TracerProvider({
       resource,
       sampler: createAlwaysRecordSampler(new BrowserSampler(hooks)),
-      spanProcessors: [new BrowserSpanProcessor(hooks)],
+      spanProcessors: [this.#spanProcessor],
       spanLimits: {
         attributeCountLimit: 128,
         eventCountLimit: 128,
@@ -161,7 +177,9 @@ export class BrowserInstance implements SpectroGuard {
     this.#errors = new ErrorPipeline({
       diagnostics: this.#diagnostics,
       redaction: this.#redaction,
-      loggerProvider: this.#loggerProvider,
+      emitErrorEvent: (body, attributes) => {
+        this.#emitInternalEvent('spectro.browser.error', body, attributes, SEVERITY_NUMBERS.error);
+      },
       release: config.release,
       currentRoute: () => this.currentRoute(),
     });
@@ -238,9 +256,16 @@ export class BrowserInstance implements SpectroGuard {
     };
   }
 
-  /** Session ID, for tests and support pages. */
-  get sessionId(): string {
+  /** Session ID, for tests and support pages; undefined pre-consent. */
+  get sessionId(): string | undefined {
     return this.#sessionId;
+  }
+
+  #ensureSession(): void {
+    if (this.#sessionId === undefined) {
+      this.#sessionId = loadSessionId();
+      this.#sessionSampled = isSessionSampled(this.#sessionId, this.#config.samplingRatio);
+    }
   }
 
   get sessionSampled(): boolean {
@@ -273,9 +298,11 @@ export class BrowserInstance implements SpectroGuard {
 
   #correlationAttributes(): Attributes {
     const attributes: Attributes = {
-      'session.id': this.#sessionId,
       'spectro.navigation.id': this.#navigationId,
     };
+    if (this.#sessionId !== undefined) {
+      attributes['session.id'] = this.#sessionId;
+    }
     if (this.#userId !== undefined) {
       attributes['user.id'] = this.#userId;
     }
@@ -350,17 +377,32 @@ export class BrowserInstance implements SpectroGuard {
         this.#diagnostics.increment('consentDropped');
         return;
       }
+      this.#emitInternalEvent(eventName, eventName, attributes, SEVERITY_NUMBERS.info);
+    } catch {
+      // Telemetry never crashes the app.
+    }
+  }
+
+  #emitInternalEvent(
+    eventName: string,
+    body: string,
+    attributes: Attributes,
+    severityNumber: number,
+  ): void {
+    const previous = this.#internalEventName;
+    this.#internalEventName = eventName;
+    try {
       const logger = this.#loggerProvider.getLogger('@auricvex/spectro', SPECTRO_VERSION);
       logger.emit({
-        severityNumber: SEVERITY_NUMBERS.info,
-        severityText: 'INFO',
-        body: eventName,
+        severityNumber,
+        severityText: severityNumber >= SEVERITY_NUMBERS.error ? 'ERROR' : 'INFO',
+        body,
         eventName,
         attributes: { ...attributes, 'event.name': eventName },
         context: context.active(),
       });
-    } catch {
-      // Telemetry never crashes the app.
+    } finally {
+      this.#internalEventName = previous;
     }
   }
 
@@ -403,7 +445,9 @@ export class BrowserInstance implements SpectroGuard {
   #startSpan(name: string, attributes: Attributes): Span | undefined {
     try {
       const tracer = this.#tracerProvider.getTracer('@auricvex/spectro', SPECTRO_VERSION);
-      return tracer.startSpan(name, { kind: SpanKind.CLIENT, attributes });
+      const span = tracer.startSpan(name, { kind: SpanKind.CLIENT, attributes });
+      this.#fetchSpans.add(span);
+      return span;
     } catch {
       return undefined;
     }
@@ -494,7 +538,7 @@ export class BrowserInstance implements SpectroGuard {
 
   setEnabled(enabled: boolean): void {
     try {
-      if (this.#state !== 'active' || typeof enabled !== 'boolean') {
+      if (this.#state !== 'active' || typeof enabled !== 'boolean' || this.#framed) {
         return;
       }
       if (this.#enabled === enabled) {
@@ -506,11 +550,18 @@ export class BrowserInstance implements SpectroGuard {
         // stored user ID (spec 7.4). Nothing queued while disabled
         // is sent later; there is no backfill on re-grant.
         this.#instrumentations.uninstall();
+        this.#spanProcessor?.invalidateActiveSpans();
         const purged = this.#transport.purge();
         this.#diagnostics.increment('consentDropped', purged);
         this.#userId = undefined;
+        this.#errors.clear();
+        this.#routePattern = undefined;
+        this.#linkedTraceId = undefined;
+        this.#linkedSpanId = undefined;
       } else {
         this.#enabled = true;
+        this.#ensureSession();
+        this.#navigationId = randomId();
         if (!this.#framed) {
           this.#instrumentations.install(false);
         }

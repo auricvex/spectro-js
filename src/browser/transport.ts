@@ -60,6 +60,7 @@ export class BrowserTransport {
   readonly #options: TransportOptions;
   #queues: Record<OtlpSignal, QueuedRecord[]> = { traces: [], logs: [] };
   #timer: ReturnType<typeof setTimeout> | undefined;
+  #timerDeadline = 0;
   #flushing: Promise<void> | undefined;
   #pausedUntil = 0;
   #closed = false;
@@ -124,9 +125,19 @@ export class BrowserTransport {
   }
 
   #schedule(delayMillis: number): void {
-    if (this.#timer !== undefined || this.#closed) {
+    if (this.#closed) {
       return;
     }
+    const deadline = Date.now() + delayMillis;
+    if (this.#timer !== undefined && this.#timerDeadline <= deadline) {
+      return;
+    }
+    // An earlier deadline (the 50-record / 48 KiB trigger) replaces
+    // a pending interval timer instead of waiting it out.
+    if (this.#timer !== undefined) {
+      clearTimeout(this.#timer);
+    }
+    this.#timerDeadline = deadline;
     this.#timer = setTimeout(() => {
       this.#timer = undefined;
       void this.flush();
@@ -230,7 +241,12 @@ export class BrowserTransport {
         // have landed despite the lost response.
         await delay(RETRY_DELAY_MILLIS);
         if (!this.#options.isEnabled() || this.#closed) {
-          this.#options.diagnostics.increment('exportDropped', batch.length);
+          // A closed transport's in-flight batch was already counted
+          // as shutdownDropped by the shutdown timeout; counting it
+          // again here would double-count the same records.
+          if (!this.#closed) {
+            this.#options.diagnostics.increment('exportDropped', batch.length);
+          }
           return;
         }
         outcome = await this.#post(signal, body, false);

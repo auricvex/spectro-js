@@ -45,11 +45,44 @@ for (const fixture of fixtures) {
     const chunks = outputs.filter((output) => output.type === 'chunk');
     const code = chunks.map((chunk) => chunk.code).join('\n');
     const moduleIds = chunks.flatMap((chunk) => Object.keys(chunk.modules ?? {}));
-    const nodeBuiltins = moduleIds.filter(
-      (id) => id.startsWith('node:') || /(^|\/)node_modules\/node:/.test(id),
+    // Externalized imports (including side-effect `import 'node:fs'`,
+    // which leaves no `from` in the code) surface in chunk.imports /
+    // dynamicImports, so check those too, plus bare builtin names.
+    const bareBuiltins = new Set([
+      'assert',
+      'buffer',
+      'child_process',
+      'cluster',
+      'crypto',
+      'dgram',
+      'dns',
+      'events',
+      'fs',
+      'http',
+      'https',
+      'net',
+      'os',
+      'path',
+      'perf_hooks',
+      'process',
+      'stream',
+      'tls',
+      'url',
+      'util',
+      'vm',
+      'worker_threads',
+      'zlib',
+    ]);
+    const externalIds = chunks.flatMap((chunk) => [
+      ...(chunk.imports ?? []),
+      ...(chunk.dynamicImports ?? []),
+    ]);
+    const nodeBuiltins = [...moduleIds, ...externalIds].filter(
+      (id) =>
+        id.startsWith('node:') || bareBuiltins.has(id) || /(^|\/)node_modules\/node:/.test(id),
     );
     const nodeImports =
-      code.match(/(?:from\s*|import\s*\(|require\s*\()\s*["']node:[^"']+["']/g) ?? [];
+      code.match(/(?:from\s*|import\s*\(?\s*|require\s*\()\s*["']node:[^"']+["']/g) ?? [];
     // Secret-handling code paths (spec 5.4): header parsing or env
     // access. The variable name alone may appear in a config error
     // message telling browser users credentials belong on the server.

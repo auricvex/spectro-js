@@ -53,6 +53,16 @@ export interface BrowserProcessorHooks {
   correlationAttributes: () => Attributes;
   /** Emit the force-kept error event for an error-status span. */
   onErrorSpan: (span: ReadableSpan) => void;
+  /**
+   * Consume the internal-event marker for the log record currently
+   * being emitted synchronously by spectro itself. Application log
+   * records cannot forge it: a user-supplied `event.name` or
+   * force-keep attribute never grants event counting, final-flush
+   * priority, or a sampling bypass.
+   */
+  takeInternalEventName: () => string | undefined;
+  /** True only for spans spectro's fetch instrumentation started. */
+  isFetchSpan: (span: ReadableSpan) => boolean;
 }
 
 /**
@@ -118,25 +128,42 @@ export const FETCH_SPAN_ATTRIBUTE = 'spectro.fetch';
 
 export class BrowserSpanProcessor implements SpanProcessor {
   readonly #hooks: BrowserProcessorHooks;
+  readonly #activeSpans = new Set<ReadableSpan>();
+  readonly #droppedSpans = new WeakSet<ReadableSpan>();
 
   constructor(hooks: BrowserProcessorHooks) {
     this.#hooks = hooks;
   }
 
-  onStart(_span: Span, _parentContext: Context): void {
-    // Sampling already counted the span; nothing to do at start.
+  onStart(span: Span, _parentContext: Context): void {
+    const readable = span as unknown as ReadableSpan;
+    this.#activeSpans.add(readable);
+    if (!this.#hooks.isEnabled()) {
+      // A span started before consent must not be exported (or
+      // force-kept as an error) if consent is granted before it ends:
+      // pre-consent data must not exist, let alone be backfilled.
+      this.#droppedSpans.add(readable);
+    }
+  }
+
+  /** Mark every in-flight span dropped (consent revoke). */
+  invalidateActiveSpans(): void {
+    for (const span of this.#activeSpans) {
+      this.#droppedSpans.add(span);
+    }
   }
 
   onEnd(span: ReadableSpan): void {
     const { diagnostics } = this.#hooks;
+    this.#activeSpans.delete(span);
     try {
-      if (!this.#hooks.isEnabled()) {
+      if (this.#droppedSpans.has(span) || !this.#hooks.isEnabled()) {
         // Consent beats force-keep, always (D24).
         diagnostics.increment('consentDropped');
         return;
       }
       const sampled = (span.spanContext().traceFlags & TraceFlags.SAMPLED) !== 0;
-      const isFetchSpan = span.attributes[FETCH_SPAN_ATTRIBUTE] === true;
+      const isFetchSpan = this.#hooks.isFetchSpan(span);
       if (!sampled) {
         // Already counted in spansSampledOut by the sampler. An
         // error completion still force-keeps an error event (7.3),
@@ -157,8 +184,10 @@ export class BrowserSpanProcessor implements SpanProcessor {
       const record = queuedRecord(
         'traces',
         priority,
-        span.instrumentationScope.name,
-        span.instrumentationScope.version,
+        redactText(span.instrumentationScope.name, this.#hooks.redaction),
+        span.instrumentationScope.version === undefined
+          ? undefined
+          : redactText(span.instrumentationScope.version, this.#hooks.redaction),
         encodeSpan(span),
       );
       if (!this.#hooks.transport.enqueue(record) && this.#hooks.transport.closed) {
@@ -183,16 +212,18 @@ export class BrowserSpanProcessor implements SpanProcessor {
     try {
       const mutable = span as unknown as MutableSpan;
       const correlation = this.#hooks.correlationAttributes();
+      // Correlation keys come first (so the 128-attribute cap can
+      // never truncate session/user identity away) and last (so a
+      // user-supplied session.id/user.id can never spoof them).
       const merged: Record<string, unknown> = {
+        ...correlation,
         ...(span.attributes as Record<string, unknown>),
+        ...correlation,
       };
-      for (const [key, value] of Object.entries(correlation)) {
-        if (merged[key] === undefined) {
-          merged[key] = value;
-        }
-      }
-      // The internal fetch marker never leaves the device.
+      // The internal fetch marker never leaves the device, and a
+      // user-supplied copy of it grants nothing.
       delete merged[FETCH_SPAN_ATTRIBUTE];
+      delete merged[FORCE_KEEP_ATTRIBUTE];
       mutable.name = redactText(span.name, redaction);
       mutable.attributes = cleanAttributes(merged, redaction) as Record<string, unknown>;
       diagnostics.increment('attributesTruncated', span.droppedAttributesCount);
@@ -265,10 +296,12 @@ export class BrowserLogProcessor implements LogRecordProcessor {
         return;
       }
       const attributes = record.attributes as Record<string, unknown>;
-      const eventName =
-        record.eventName ??
-        (typeof attributes['event.name'] === 'string' ? attributes['event.name'] : undefined);
-      const forceKept = attributes[FORCE_KEEP_ATTRIBUTE] === true;
+      // Only spectro's own synchronous emission carries the internal
+      // marker. A user log record naming itself an error event (or
+      // setting the force-keep attribute) is an ordinary log record:
+      // no sampling bypass, no event priority, no eventsEmitted.
+      const eventName = this.#hooks.takeInternalEventName();
+      const forceKept = eventName === 'spectro.browser.error';
       if (!this.#hooks.isSessionSampled() && !forceKept) {
         // Sampled-out session: logs and events are wholly out (7.3).
         // There is no sampled-out log counter in the shared
@@ -277,14 +310,15 @@ export class BrowserLogProcessor implements LogRecordProcessor {
         diagnostics.increment('exportDropped');
         return;
       }
-      const merged: Record<string, unknown> = { ...attributes };
+      const correlation = this.#hooks.correlationAttributes();
+      const merged: Record<string, unknown> = {
+        ...correlation,
+        ...attributes,
+        ...correlation,
+      };
       delete merged[FORCE_KEEP_ATTRIBUTE];
-      for (const [key, value] of Object.entries(this.#hooks.correlationAttributes())) {
-        if (merged[key] === undefined) {
-          merged[key] = value;
-        }
-      }
-      if (eventName !== undefined && merged['event.name'] === undefined) {
+      delete merged[FETCH_SPAN_ATTRIBUTE];
+      if (eventName !== undefined) {
         merged['event.name'] = eventName;
       }
       const cleaned: Attributes = cleanAttributes(merged, redaction);
@@ -317,8 +351,10 @@ export class BrowserLogProcessor implements LogRecordProcessor {
       const queued = queuedRecord(
         'logs',
         eventPriority(eventName),
-        record.instrumentationScope.name,
-        record.instrumentationScope.version,
+        redactText(record.instrumentationScope.name, redaction),
+        record.instrumentationScope.version === undefined
+          ? undefined
+          : redactText(record.instrumentationScope.version, redaction),
         encodeLogRecord(record),
       );
       if (this.#hooks.transport.enqueue(queued)) {

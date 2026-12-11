@@ -56,6 +56,7 @@ export interface FakeBrowser {
   beacons: BeaconRequest[];
   /** Application fetch calls (non-export), with the init seen. */
   appFetches: Array<{ input: unknown; init: RequestInit | undefined }>;
+  storage: Map<string, string>;
   setAppFetch: (fn: (input: unknown, init?: RequestInit) => Promise<Response>) => void;
   setExportResponder: (fn: (request: ExportRequest) => Promise<Response> | Response) => void;
   setBeaconResult: (result: boolean) => void;
@@ -185,6 +186,7 @@ export function installFakeBrowser(
     exports,
     beacons,
     appFetches,
+    storage,
     setAppFetch: (fn) => {
       appFetch = fn;
     },

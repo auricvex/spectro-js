@@ -44,10 +44,10 @@ export class BrowserInstrumentations {
   #consoleOriginal: { warn: typeof console.warn; error: typeof console.error } | undefined;
   #consoleWrapped: { warn: typeof console.warn; error: typeof console.error } | undefined;
   #consoleActive = false;
+  #consoleToken = 0;
   #resourceObserver: PerformanceObserver | undefined;
   #resourceAggregates = new Map<string, { count: number; durationMs: number }>();
   #resourceTimer: ReturnType<typeof setInterval> | undefined;
-  #finalFlushArmed = true;
 
   constructor(host: InstrumentHost) {
     this.#host = host;
@@ -78,7 +78,6 @@ export class BrowserInstrumentations {
     this.#generation += 1;
     const config = this.#host.config;
     this.#lastPath = normalizeUrlPath(window.location.pathname);
-    this.#finalFlushArmed = true;
 
     this.#listen(window, 'error', (event) => {
       const errorEvent = event as ErrorEvent;
@@ -96,8 +95,6 @@ export class BrowserInstrumentations {
     this.#listen(document, 'visibilitychange', () => {
       if (document.visibilityState === 'hidden') {
         this.#triggerFinalFlush();
-      } else {
-        this.#finalFlushArmed = true;
       }
     });
     this.#listen(window, 'pagehide', () => {
@@ -106,7 +103,6 @@ export class BrowserInstrumentations {
     this.#listen(window, 'pageshow', (event) => {
       if ((event as PageTransitionEvent).persisted) {
         // bfcache restore: fresh navigation ID, same session (7.2).
-        this.#finalFlushArmed = true;
         if (config.navigation) {
           this.#emitNavigation('back-forward');
         }
@@ -206,10 +202,9 @@ export class BrowserInstrumentations {
   }
 
   #triggerFinalFlush(): void {
-    if (!this.#finalFlushArmed) {
-      return;
-    }
-    this.#finalFlushArmed = false;
+    // No arming gate: visibility-hidden followed by pagehide must
+    // flush records queued between the two, and a final flush on an
+    // empty queue sends nothing, so dedupe buys nothing.
     // Final web-vitals and resource aggregates are collected first,
     // synchronously, so they are in the beacon, not racing it (7.6).
     this.collectFinal();
@@ -226,6 +221,19 @@ export class BrowserInstrumentations {
 
   #installNavigation(initial: boolean): void {
     this.#historyActive = true;
+    if (
+      this.#wrappedPushState !== undefined &&
+      window.history.pushState !== this.#wrappedPushState &&
+      window.history.pushState !== this.#originalPushState
+    ) {
+      // Application code wrapped over or replaced history while
+      // spectro was uninstalled. Re-wrap the current functions
+      // instead of clobbering the application's wrapper; the path
+      // dedupe in handleSpaNavigation prevents double events if
+      // the old spectro wrapper is still in the chain below.
+      this.#wrappedPushState = undefined;
+      this.#wrappedReplaceState = undefined;
+    }
     if (this.#wrappedPushState === undefined) {
       this.#originalPushState = window.history.pushState;
       this.#originalReplaceState = window.history.replaceState;
@@ -304,9 +312,10 @@ export class BrowserInstrumentations {
       // Navigation API echoing a history navigation already emitted.
       return;
     }
+    const previousPath = this.#lastPath;
     this.#lastPath = path;
-    // Pending vitals belong to the page being left.
-    this.#vitals.emitPending();
+    // Pending vitals belong to the page being left, route included.
+    this.#vitals.emitPending(previousPath);
     this.#host.onNavigation(type, path, Math.max(0, performance.now() - startedPerf));
   }
 
@@ -361,18 +370,36 @@ export class BrowserInstrumentations {
 
   #installConsole(): void {
     this.#consoleActive = true;
-    if (this.#consoleWrapped !== undefined) {
+    if (
+      this.#consoleWrapped !== undefined &&
+      this.#consoleOriginal !== undefined &&
+      (console.warn === this.#consoleWrapped.warn || console.warn === this.#consoleOriginal.warn) &&
+      (console.error === this.#consoleWrapped.error ||
+        console.error === this.#consoleOriginal.error)
+    ) {
       console.warn = this.#consoleWrapped.warn;
       console.error = this.#consoleWrapped.error;
       return;
     }
+    // First install, or application code wrapped over/replaced
+    // console while spectro was uninstalled: wrap the current
+    // functions rather than clobbering the application's wrapper.
+    // The token makes any older spectro wrapper still in the chain
+    // a pure passthrough, so capture can never double-log.
+    this.#consoleToken += 1;
+    const token = this.#consoleToken;
     this.#consoleOriginal = { warn: console.warn, error: console.error };
     const original = this.#consoleOriginal;
     const wrap =
       (level: LogLevel, originalFn: typeof console.warn) =>
       (...args: unknown[]): void => {
         originalFn.apply(console, args);
-        if (!this.#consoleActive || !this.#installed || !this.#host.isEnabled()) {
+        if (
+          token !== this.#consoleToken ||
+          !this.#consoleActive ||
+          !this.#installed ||
+          !this.#host.isEnabled()
+        ) {
           return;
         }
         try {

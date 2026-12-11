@@ -86,6 +86,20 @@ export interface ResolvedBrowserConfig {
   identitySource: Record<string, unknown>;
 }
 
+/** Evaluate the consent function form of `enabled`, exactly once. */
+export function evaluateEnabledFunction(fn: () => boolean): boolean {
+  let result: unknown;
+  try {
+    result = fn();
+  } catch {
+    throw new SpectroConfigError('enabled function threw during init');
+  }
+  if (typeof result !== 'boolean') {
+    throw new SpectroConfigError('enabled function must return a boolean');
+  }
+  return result;
+}
+
 const KNOWN_KEYS: readonly string[] = [
   'serviceName',
   'environment',
@@ -139,6 +153,7 @@ export function resolveBrowserConfig(
   config: BrowserConfig,
   origin: string,
   warn: WarnFn = browserWarnOnce,
+  options: { deferEnabledEvaluation?: boolean } = {},
 ): ResolvedBrowserConfig {
   if (typeof config !== 'object' || config === null || Array.isArray(config)) {
     throw new SpectroConfigError('browser config must be an object');
@@ -183,16 +198,11 @@ export function resolveBrowserConfig(
   } else if (typeof config.enabled === 'function') {
     // Evaluated exactly once, at init (spec 7.4): it exists to read a
     // consent cookie at startup. Runtime changes use setEnabled().
-    let result: unknown;
-    try {
-      result = config.enabled();
-    } catch {
-      throw new SpectroConfigError('enabled function threw during init');
-    }
-    if (typeof result !== 'boolean') {
-      throw new SpectroConfigError('enabled function must return a boolean');
-    }
-    enabled = result;
+    // The caller may defer evaluation until it knows this init will
+    // actually create the instance, so a duplicate init (HMR) never
+    // re-evaluates it.
+    enabled =
+      options.deferEnabledEvaluation === true ? true : evaluateEnabledFunction(config.enabled);
   } else if (typeof config.enabled === 'boolean') {
     enabled = config.enabled;
   } else {

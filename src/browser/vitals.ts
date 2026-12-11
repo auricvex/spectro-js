@@ -86,9 +86,9 @@ export class WebVitals {
   }
 
   /** Emit every pending final value not yet emitted. */
-  emitPending(): void {
+  emitPending(routeOverride?: string): void {
     for (const name of [...this.#states.keys()]) {
-      this.#emit(name);
+      this.#emit(name, routeOverride);
     }
   }
 
@@ -138,7 +138,7 @@ export class WebVitals {
     }
   }
 
-  #emit(name: string): void {
+  #emit(name: string, routeOverride?: string): void {
     const state = this.#states.get(name);
     if (state === undefined || !this.#host.isActive()) {
       return;
@@ -152,7 +152,7 @@ export class WebVitals {
       'spectro.web_vital.name': name,
       'spectro.web_vital.value': state.value,
       'spectro.web_vital.rating': ratingFor(name, state.value),
-      'url.path': normalizeUrlPath(window.location.pathname),
+      'url.path': routeOverride ?? normalizeUrlPath(window.location.pathname),
     });
   }
 }
