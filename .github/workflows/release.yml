@@ -97,7 +97,7 @@ jobs:
       - name: Full gate
         run: |
           pnpm check
-          pnpm test
+          pnpm test:coverage
           pnpm package
 
       - name: Check whether this version is already on npm

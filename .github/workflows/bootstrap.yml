@@ -127,7 +127,7 @@ jobs:
       - name: Full gate
         run: |
           pnpm check
-          pnpm test
+          pnpm test:coverage
           pnpm package
 
       - name: Publish 0.0.0 placeholder to npm

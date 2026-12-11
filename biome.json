@@ -12,7 +12,6 @@
       "!dist",
       "!node_modules",
       "!coverage",
-      "!.changeset/*.md",
       "!examples/**/*.svelte",
       "!examples/*/.svelte-kit",
       "!examples/*/build",

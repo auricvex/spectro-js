@@ -63,7 +63,7 @@ jobs:
       # coverage provider or thresholds configured, so the gate is the
       # plain test suite until a coverage gate is deliberately added.
       - name: Test
-        run: pnpm test
+        run: pnpm test:coverage
 
   package:
     # Deviation from the template name: there is no separate smoke
