@@ -56,9 +56,14 @@ OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer%20<token>  # server env only
 - **Telemetry never crashes the app.** Invalid configuration throws
   at `init()`; after init, exporter and network failures are counted
   in `diagnostics()`, never thrown into application code.
-- **No silent loss.** Anything dropped — sampled out, queue full,
-  consent off, export failed — increments a diagnostics counter.
-  "We sent nothing" is always explainable from `diagnostics()`.
+- **No silent loss.** Anything spectro drops in a running process —
+  sampled out, queue full, consent off, export failed — increments a
+  diagnostics counter, so "we sent nothing" is explainable from
+  `diagnostics()`. The honest limits: a process killed before flush,
+  telemetry that was never created, or an upstream that accepts a
+  batch and then discards it are outside what any in-process counter
+  can report; flush/shutdown timeouts count what was still queued
+  when they expire.
 - **Standard wire, standard names.** OTLP/HTTP only, OpenTelemetry
   semantic conventions wherever a convention exists. Any OTLP backend
   works; there is no vendor lock-in.
@@ -201,7 +206,12 @@ output — so downstream never sees the original values:
 Sampling is parent-based and always-on at ratio `1.0` by default.
 Set `sampling.ratio` to turn volume down, and
 `sampling.forceKeep` rules (span name, route pattern, or attribute
-values) to always keep specific spans. A sampler cannot know at span
+values) to keep specific spans regardless of ratio. One exception:
+force-keep does **not** override a sampled-out remote parent — a
+child of an unsampled upstream trace stays unsampled in every mode,
+because exporting it would create an orphan span and second-guess
+the upstream decision. Force-keep applies to root spans and to
+children of sampled parents. A sampler cannot know at span
 start whether a span will end in error, so spectro does not claim
 "keep all errors" for spans: errors are force-kept as log records
 carrying the trace ID even when the span was sampled out, so the
@@ -218,6 +228,14 @@ not apply to a runtime are `0`, never absent, and they contain no
 attribute values, URLs, or credentials — they are safe to expose on
 a health endpoint. `lastExportError`, when present, is sanitized to
 an error name plus HTTP status only.
+
+One ownership note: while a spectro instance is active, spectro owns
+the OpenTelemetry diagnostic logger (`diag.setLogger`) — `init()`
+installs its own so provider-registration refusals and exporter
+complaints are surfaced instead of vanishing, replacing any diag
+logger set before it. Do not install your own diag logger while
+spectro is active; it would either replace spectro's (and re-hide
+those failures) or be replaced by it.
 
 ## Testing
 

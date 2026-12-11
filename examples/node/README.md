@@ -44,6 +44,19 @@ pnpm --filter @auricvex/spectro-example-node start
 Upstream credentials belong in server environment variables only —
 there is deliberately no headers field in spectro's config.
 
+Per-signal endpoints (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`,
+`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`,
+`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`) also select real mode and are
+honoured as set — the fake upstream never silently overrides them.
+Conversely, if header variables (`OTEL_EXPORTER_OTLP_HEADERS` or the
+per-signal `…_HEADERS` forms) are set with no endpoint anywhere, the
+example warns and ignores them in fake-upstream mode, so real
+credentials are never sent to the local fake upstream.
+
+With `OTEL_SDK_DISABLED=true` the example prints that the SDK is
+disabled and exits cleanly without exporting anything; unset it to
+run the example.
+
 ## Standalone fake upstream
 
 For manual experiments with any OTLP/JSON exporter:
