@@ -69,6 +69,12 @@ export class BoundedBatchQueue<T> {
     }
     this.#queue.push(record);
     if (this.#queue.length >= this.#maxBatchSize) {
+      // A full batch expedites export: replace any pending batch
+      // timer with an immediate drain instead of waiting it out.
+      if (this.#timer !== undefined) {
+        clearTimeout(this.#timer);
+        this.#timer = undefined;
+      }
       this.#schedule(0);
     } else {
       this.#schedule(this.#scheduledDelayMillis);

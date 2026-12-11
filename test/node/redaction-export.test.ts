@@ -216,6 +216,47 @@ describe('node/redaction-export', () => {
     expect(attributes['example.keep']).toBe('kept');
   });
 
+  it('dropped prototype keys do not leak: toString/constructor/__proto__', async () => {
+    upstream = await startFakeUpstream();
+    const guard = init({
+      serviceName: 'example-service',
+      endpoint: upstream.url,
+      shutdownSignals: false,
+      redactor: {
+        redact: (key, value) =>
+          key === 'toString' || key === 'constructor' || key === '__proto__' ? undefined : value,
+      },
+    });
+    const attributes: Record<string, string> = { 'example.keep': 'kept' };
+    Object.defineProperty(attributes, 'toString', {
+      value: 'secret-tostring',
+      enumerable: true,
+    });
+    Object.defineProperty(attributes, 'constructor', {
+      value: 'secret-constructor',
+      enumerable: true,
+    });
+    Object.defineProperty(attributes, '__proto__', {
+      value: 'secret-proto',
+      enumerable: true,
+    });
+    guard.logger.info('prototype keys', attributes);
+    await guard.flush();
+    const wire = upstream.requests.map((request) => request.rawBody).join('\n');
+    for (const secret of ['secret-tostring', 'secret-constructor', 'secret-proto']) {
+      expect(wire, secret).not.toContain(secret);
+      expect(consoleCapture.stdout.join(''), secret).not.toContain(secret);
+    }
+    const log = upstream
+      .logs()
+      .find((entry) => String(anyValueToJs(entry['body'])).includes('prototype'));
+    const exported = attributesToObject(log?.['attributes']);
+    expect(exported['example.keep']).toBe('kept');
+    expect(Object.hasOwn(exported, 'toString')).toBe(false);
+    expect(Object.hasOwn(exported, 'constructor')).toBe(false);
+    expect(Object.hasOwn(exported, '__proto__')).toBe(false);
+  });
+
   it('redactEmail false is the explicit opt-out', async () => {
     upstream = await startFakeUpstream();
     const guard = init({

@@ -270,9 +270,12 @@ export class SpectroLogProcessor implements LogRecordProcessor {
       );
       const mutableAttributes = record.attributes as Record<string, unknown>;
       for (const key of Object.keys(record.attributes)) {
-        if (!(key in cleaned)) {
+        // Object.hasOwn, never the in operator: prototype keys
+        // (toString, constructor, __proto__) are "in" every plain
+        // object, so in would keep a dropped secret under such a key.
+        if (!Object.hasOwn(cleaned, key)) {
           delete mutableAttributes[key];
-          if (key in mutableAttributes) {
+          if (Object.hasOwn(mutableAttributes, key)) {
             diagnostics.increment('redactionErrors');
             return;
           }

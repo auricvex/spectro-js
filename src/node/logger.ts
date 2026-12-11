@@ -126,8 +126,11 @@ export class NodeLogger implements Logger {
         return;
       }
       // Log-level filtering happens before queueing and filtered
-      // records are not counted as drops (spec section 6.3).
-      if (LEVEL_ORDER[level] < LEVEL_ORDER[options.logLevel]) {
+      // records are not counted as drops (spec section 6.3). Error
+      // force-keep records (captureException, error-status span
+      // completion) beat logLevel: a fatal-only log level must not
+      // silently swallow captured failures (spec section 6.5).
+      if (extra?.errorLog !== true && LEVEL_ORDER[level] < LEVEL_ORDER[options.logLevel]) {
         return;
       }
       let merged: Attributes;
