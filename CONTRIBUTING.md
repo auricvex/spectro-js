@@ -126,6 +126,9 @@ a breaking change at any version.
 
 ## Releases
 
+The maintainer checklist, including the one-time first-release
+bootstrap in exact order, is in [RELEASING.md](RELEASING.md).
+
 Maintainer-only, by changelog and tag. Bump `version` in
 `package.json`, move the `[Unreleased]` entries under a dated
 `## [X.Y.Z]` heading in the same pull request, merge, then push the

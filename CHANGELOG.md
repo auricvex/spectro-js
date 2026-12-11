@@ -7,10 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Nothing has been published yet: the package version is still `0.0.0`,
-there is no `@auricvex/spectro` release on npm, and the entries below
-describe work built and verified in this repository (Phases 1-3), not
-a released version. Phase 4 (docs and release) is not done.
+Nothing yet. Entries for the next release go here.
+
+## [0.1.0] - Unreleased
+
+First release. Draft section: the date replaces `Unreleased` in this
+heading in the same change that bumps `package.json` from `0.0.0` to
+`0.1.0`, immediately before the `v0.1.0` tag (see `RELEASING.md`).
+Until that tag is pushed and the release workflow publishes, nothing
+below is on npm.
 
 ### Added
 
@@ -81,4 +86,33 @@ a released version. Phase 4 (docs and release) is not done.
   Publishing with provenance and creates the GitHub Release from the
   changelog section), a one-time maintainer-manual npm bootstrap
   workflow for the first publish, and consolidated CI with a weekly
-  dependency audit. No release has been cut with it yet.
+  dependency audit.
+
+### Known limits
+
+- ESM only, Node.js `>=22.15.0`, and `@opentelemetry/api` `^1.10.0`
+  as a peer dependency. Edge, Bun, Deno, and Cloudflare Workers are
+  not claimed or CI-tested in this release.
+- SvelteKit is an optional peer (`^2.70.0 || ^3.0.0`), verified
+  against SvelteKit 3.5.2 and 2.70.4 with `adapter-node`. For
+  production use SvelteKit `>=3.5.2`: the Kit 2 line is unpatched
+  upstream for known advisories, and the Kit 2 end of the range is
+  compatibility evidence, not a recommendation to stay on Kit 2.
+- The relay accepts OTLP/JSON only (protobuf is rejected with
+  `415`), is same-origin only with no CORS mode, and browser
+  configuration has no credential, token, or DPoP provider fields:
+  browser telemetry goes through the same-origin relay, or to a
+  direct endpoint that needs no client credential.
+- No auto-instrumentation by default (browser `fetch` spans are the
+  single exception), no XHR instrumentation, and console capture is
+  opt-in only. There is no offline persistence: the browser queue is
+  in-memory and bounded, final flush on page hide is capped at a
+  combined 56 KiB budget, and delivery is at-least-once, so
+  backends must tolerate duplicate batches.
+- A back/forward-cache (`pageshow.persisted`) restore is not proven
+  in headless browsers and is not claimed as covered; real tab-close
+  flush is tested in Chromium, Firefox, and WebKit.
+- Pre-1.0: minor versions may break API, with every break documented
+  here; patch versions never break. Privacy defaults are treated as
+  stable from this release: weakening one is a breaking change at
+  any version.
