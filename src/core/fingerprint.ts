@@ -12,36 +12,55 @@ export interface ErrorInfo {
   stack?: string;
 }
 
-/** Extract name/message/stack from anything thrown. Never throws. */
+/** Extract name/message/stack from anything thrown. Never throws:
+ * throwing `name`/`message`/`stack` getters fail closed to generic
+ * values rather than propagating into application code. */
 export function extractErrorInfo(error: unknown): ErrorInfo {
-  if (error instanceof Error) {
-    const info: ErrorInfo = {
-      name: error.name.length > 0 ? error.name : 'Error',
-      message: error.message,
-    };
-    if (typeof error.stack === 'string' && error.stack.length > 0) {
-      info.stack = error.stack;
+  try {
+    if (error instanceof Error) {
+      const info: ErrorInfo = {
+        name: safeString(() => error.name) || 'Error',
+        message: safeString(() => error.message) ?? 'Unknown error',
+      };
+      const stack = safeString(() => error.stack);
+      if (stack !== undefined && stack.length > 0) {
+        info.stack = stack;
+      }
+      return info;
     }
-    return info;
-  }
-  if (typeof error === 'string') {
-    return { name: 'Error', message: error };
-  }
-  if (typeof error === 'object' && error !== null) {
-    const record = error as Record<string, unknown>;
-    const name = typeof record['name'] === 'string' ? record['name'] : 'Error';
-    const message = typeof record['message'] === 'string' ? record['message'] : 'Unknown error';
-    const info: ErrorInfo = { name, message };
-    if (typeof record['stack'] === 'string') {
-      info.stack = record['stack'];
+    if (typeof error === 'string') {
+      return { name: 'Error', message: error };
     }
-    return info;
+    if (typeof error === 'object' && error !== null) {
+      const record = error as Record<string, unknown>;
+      const info: ErrorInfo = {
+        name: safeString(() => record['name']) || 'Error',
+        message: safeString(() => record['message']) ?? 'Unknown error',
+      };
+      const stack = safeString(() => record['stack']);
+      if (stack !== undefined) {
+        info.stack = stack;
+      }
+      return info;
+    }
+  } catch {
+    // A hostile proxy can throw on `instanceof` itself.
+    return { name: 'Error', message: 'Unknown error' };
   }
   return { name: 'Error', message: 'Unknown error' };
 }
 
+function safeString(read: () => unknown): string | undefined {
+  try {
+    const value = read();
+    return typeof value === 'string' ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 const UUID = /\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/g;
-const URL_LIKE = /(?:[A-Za-z][A-Za-z0-9+.-]*:\/\/|\/)[^\s"'<>\])}]+/g;
+const URL_LIKE = /(?<![A-Za-z0-9+.-])(?:[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/|\/)[^\s"'<>\])}]+/g;
 const LONG_HEX = /\b[0-9a-fA-F]{16,}\b/g;
 const NUMBER = /\b[0-9]+(?:\.[0-9]+)?\b/g;
 
@@ -52,7 +71,7 @@ const NUMBER = /\b[0-9]+(?:\.[0-9]+)?\b/g;
  */
 export function normalizeErrorMessage(message: string, options: RedactionOptions = {}): string {
   return redactString(message, options)
-    .replace(/\?\[REDACTED\]/g, '?')
+    .replace(/[?#]\[REDACTED\]/g, '?')
     .replace(URL_LIKE, '[URL]')
     .replace(UUID, '[UUID]')
     .replace(LONG_HEX, '[HEX]')
@@ -86,7 +105,7 @@ export function topStackFrame(stack: string | undefined): string {
     if (file.length === 0 || file === '<anonymous>') {
       continue;
     }
-    file = file.replace(/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/]+/, '');
+    file = file.replace(/^[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[^/]+/, '');
     file = file.split(/[?#]/)[0] ?? file;
     return `${fn}@${file}`;
   }
@@ -111,7 +130,12 @@ function cyrb53(text: string, seed: number): number {
  * and dependency-free so it runs identically in Node and the browser.
  */
 export function errorFingerprint(error: unknown, options: RedactionOptions = {}): string {
-  const info = extractErrorInfo(error);
+  let info: ErrorInfo;
+  try {
+    info = extractErrorInfo(error);
+  } catch {
+    info = { name: 'Error', message: 'Unknown error' };
+  }
   const material = [
     info.name,
     normalizeErrorMessage(info.message, options),

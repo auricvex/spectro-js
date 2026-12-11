@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   errorFingerprint,
+  extractErrorInfo,
   normalizeErrorMessage,
   redactStackTrace,
   topStackFrame,
@@ -10,7 +11,9 @@ import {
   isIdLikeSegment,
   normalizeUrl,
   normalizeUrlPath,
+  redactUrlsInText,
   stripUrlQueryAndFragment,
+  stripUrlUserinfo,
 } from '../../src/core/url.js';
 
 describe('core/url-normalization', () => {
@@ -83,5 +86,83 @@ describe('core/fingerprint', () => {
     expect(redacted).not.toContain('hunter2');
     expect(redacted.length).toBe(8192);
     expect(redacted.endsWith('[TRUNCATED]')).toBe(true);
+  });
+});
+
+describe('core/url-redaction-adversarial', () => {
+  it('strips query/fragment from bare, query-only, and fragment-only URLs', () => {
+    // Non-sensitive parameter names: stripping must not depend on the
+    // parameter looking like a secret.
+    expect(redactUrlsInText('open reset?code=abc123 now')).toBe('open reset?[REDACTED] now');
+    expect(redactUrlsInText('open ?code=abc123 now')).toBe('open ?[REDACTED] now');
+    expect(redactUrlsInText('open ?q=example now')).toBe('open ?[REDACTED] now');
+    expect(redactUrlsInText('open #code=abc123 now')).toBe('open #[REDACTED] now');
+    expect(redactUrlsInText('open example.com?code=abc123 now')).toBe(
+      'open example.com?[REDACTED] now',
+    );
+    expect(redactUrlsInText('open example.com/reset#code=abc123 now')).toBe(
+      'open example.com/reset#[REDACTED] now',
+    );
+    expect(redactUrlsInText('open /reset#section now')).toBe('open /reset#[REDACTED] now');
+    expect(redactUrlsInText('open https://example.com/x#frag now')).toBe(
+      'open https://example.com/x#[REDACTED] now',
+    );
+    expect(redactUrlsInText('open https://example.com/x?q=1#frag now')).toBe(
+      'open https://example.com/x?[REDACTED] now',
+    );
+    // Ordinary prose and bare paths are untouched.
+    expect(redactUrlsInText('is it ready? Yes, see /users/123')).toBe(
+      'is it ready? Yes, see /users/123',
+    );
+  });
+
+  it('strips matrix parameters from paths', () => {
+    expect(redactUrlsInText('GET /path;jsessionid=abc123 HTTP')).toBe('GET /path;[REDACTED] HTTP');
+    expect(redactUrlsInText('GET path;jsessionid=abc123/next?q=1 HTTP')).toBe(
+      'GET path;[REDACTED]/next?[REDACTED] HTTP',
+    );
+    expect(normalizeUrl('/path;jsessionid=abc123/users/123')).toBe('/path/users/:id');
+    expect(stripUrlQueryAndFragment('/path;jsessionid=abc123')).toBe('/path');
+  });
+
+  it('removes protocol-relative userinfo in both paths', () => {
+    expect(redactUrlsInText('fetch //user:example-pass@example.com/x?q=1 failed')).toBe(
+      'fetch //[REDACTED]@example.com/x?[REDACTED] failed',
+    );
+    expect(normalizeUrl('//user:example-pass@example.com/users/123?q=1')).toBe(
+      '//example.com/users/:id',
+    );
+    expect(stripUrlUserinfo('//user:example-pass@example.com/x')).toBe('//example.com/x');
+    expect(normalizeUrl('reset?code=abc123')).toBe('reset');
+    expect(normalizeUrl('?code=abc123')).toBe('');
+  });
+
+  it('does not backtrack quadratically on a huge scheme-like run', () => {
+    const huge = 'a'.repeat(200_000);
+    const started = performance.now();
+    expect(redactUrlsInText(huge)).toBe(huge);
+    const withQuery = redactUrlsInText(`${huge}://example.com/x?code=abc123`);
+    expect(withQuery).not.toContain('abc123');
+    // Generous bound: the unbounded pattern took ~18s on this input.
+    expect(performance.now() - started).toBeLessThan(2_000);
+  });
+
+  it('fingerprinting never throws on throwing getters', () => {
+    const hostile = new Error('example failure');
+    Object.defineProperty(hostile, 'name', {
+      get() {
+        throw new Error('no name');
+      },
+    });
+    expect(extractErrorInfo(hostile)).toEqual({ name: 'Error', message: 'example failure' });
+    expect(errorFingerprint(hostile)).toMatch(/^[0-9a-f]{16}$/);
+    const record: Record<string, unknown> = {};
+    Object.defineProperty(record, 'message', {
+      get() {
+        throw new Error('no message');
+      },
+    });
+    expect(extractErrorInfo(record).message).toBe('Unknown error');
+    expect(() => errorFingerprint(record)).not.toThrow();
   });
 });

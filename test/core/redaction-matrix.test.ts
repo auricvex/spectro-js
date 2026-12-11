@@ -231,3 +231,193 @@ describe('core/redaction-matrix', () => {
     ).toEqual({ when: '2026-12-11T00:00:00.000Z', err: 'Error: x' });
   });
 });
+
+describe('core/redaction-review-fixes', () => {
+  it('redacts key variants: digit suffixes, compounds, common names', () => {
+    for (const key of [
+      'token1',
+      'password2',
+      'apiKey2',
+      'clientsecret',
+      'accesstoken',
+      'authtoken',
+      'userpassword',
+      'pwd',
+      'passphrase',
+      'credentials',
+      'encryptionKey',
+      'signingKey',
+      'accessKey',
+      'bearer',
+      'jwt',
+      'otp',
+      'user.otpCode',
+    ]) {
+      expect(isSensitiveKey(key), key).toBe(true);
+    }
+    for (const key of ['author', 'authority', 'tokenizer', 'session.id', 'monkey', 'keyboard']) {
+      expect(isSensitiveKey(key), key).toBe(false);
+    }
+    expect(redactText('pwd=examplevalue token1=examplevalue client_secret=examplevalue')).toBe(
+      'pwd=[REDACTED] token1=[REDACTED] client_secret=[REDACTED]',
+    );
+  });
+
+  it('redacts value edges: unsigned/short JWT, Bearer colon, cards, emails, PGP', () => {
+    expect(redactText('jwt eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0. seen')).toBe('jwt [REDACTED] seen');
+    expect(redactText('jwt eyJh.eyJi.eyJj seen')).toBe('jwt [REDACTED] seen');
+    expect(redactText('header Bearer abc:def123 end')).toBe('header Bearer [REDACTED] end');
+    expect(redactText('card x4242424242424242y charged')).toBe('card x[REDACTED]y charged');
+    // A Luhn-valid card buried in a 20-digit run redacts the whole run.
+    expect(redactText('ref 94242424242424242999 end')).toBe('ref [REDACTED] end');
+    expect(redactText('mail user@[127.0.0.1] bounced')).toBe('mail [REDACTED] bounced');
+    expect(redactText('mail user@localhost bounced')).toBe('mail [REDACTED] bounced');
+    const pgp =
+      'key:\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc123\n-----END PGP PRIVATE KEY BLOCK-----\ndone';
+    expect(redactText(pgp)).toBe('key:\n[REDACTED]\ndone');
+    // Documented limit: an unquoted multi-word value redacts only its
+    // first word; quoting the value redacts all of it.
+    expect(redactText('password: correct horse')).toBe('password: [REDACTED] horse');
+    expect(redactText('password: "correct horse"')).toBe('password: [REDACTED]');
+  });
+
+  it('never throws: invalid Date and throwing getters fail closed', () => {
+    const diagnostics = new DiagnosticsStore();
+    expect(redactAttributes({ when: new Date(Number.NaN) }, { diagnostics })).toEqual({
+      when: '[REDACTED]',
+    });
+    expect(diagnostics.snapshot().redactionErrors).toBe(1);
+
+    const hostile: Record<string, unknown> = { ok: 'fine' };
+    Object.defineProperty(hostile, 'boom', {
+      enumerable: true,
+      get() {
+        throw new Error('no value');
+      },
+    });
+    expect(redactAttributes(hostile, { diagnostics })).toEqual({ ok: 'fine' });
+    expect(diagnostics.snapshot().redactionErrors).toBe(2);
+
+    const nested: Record<string, unknown> = { keep: 1 };
+    Object.defineProperty(nested, 'boom', {
+      enumerable: true,
+      get() {
+        throw new Error('no value');
+      },
+    });
+    expect(redactValue('payload', nested, { diagnostics })).toEqual({ keep: 1 });
+    expect(diagnostics.snapshot().redactionErrors).toBe(3);
+
+    const list: unknown[] = ['a', 'b'];
+    Object.defineProperty(list, '1', {
+      get() {
+        throw new Error('no item');
+      },
+    });
+    expect(redactValue('list', list, { diagnostics })).toEqual(['a', '[REDACTED]']);
+    expect(diagnostics.snapshot().redactionErrors).toBe(4);
+
+    const hostileError = new Error('example');
+    Object.defineProperty(hostileError, 'name', {
+      get() {
+        throw new Error('no name');
+      },
+    });
+    expect(redactAttributes({ err: hostileError }, { diagnostics })).toEqual({
+      err: '[REDACTED]',
+    });
+    expect(diagnostics.snapshot().redactionErrors).toBe(5);
+    expect(() => cleanAttributes(hostile)).not.toThrow();
+  });
+
+  it('re-runs built-in value rules on custom redactor output', () => {
+    const result = redactAttributes(
+      { note: 'plain', contact: 'plain', payload: 'plain', link: 'plain' },
+      {
+        redactor: {
+          redact(key) {
+            if (key === 'note') {
+              return 'header Bearer example-token-value';
+            }
+            if (key === 'contact') {
+              return 'mail user@example.com';
+            }
+            if (key === 'payload') {
+              return { password: 'example-value' };
+            }
+            return 'https://example.com/reset?code=abc123';
+          },
+        },
+      },
+    );
+    expect(result).toEqual({
+      note: 'header Bearer [REDACTED]',
+      contact: 'mail [REDACTED]',
+      payload: { password: '[REDACTED]' },
+      link: 'https://example.com/reset?[REDACTED]',
+    });
+  });
+
+  it('counts truncation per dropped item/value, exactly', () => {
+    const arrayDiagnostics = new DiagnosticsStore();
+    redactValue(
+      'list',
+      Array.from({ length: 100 }, (_, index) => index),
+      { diagnostics: arrayDiagnostics },
+    );
+    expect(arrayDiagnostics.snapshot().valuesTruncated).toBe(36);
+
+    const objectDiagnostics = new DiagnosticsStore();
+    const bigObject: Record<string, number> = {};
+    for (let index = 0; index < 100; index += 1) {
+      bigObject[`key${index}`] = index;
+    }
+    redactValue('object', bigObject, { diagnostics: objectDiagnostics });
+    expect(objectDiagnostics.snapshot().valuesTruncated).toBe(36);
+
+    const circularDiagnostics = new DiagnosticsStore();
+    const circular: Record<string, unknown> = { name: 'example' };
+    circular['self'] = circular;
+    redactValue('node', circular, { diagnostics: circularDiagnostics });
+    expect(circularDiagnostics.snapshot().valuesTruncated).toBe(1);
+
+    const deepDiagnostics = new DiagnosticsStore();
+    redactValue(
+      'deep',
+      { a: { a: { a: { a: { a: 'too deep' } } } } },
+      {
+        diagnostics: deepDiagnostics,
+      },
+    );
+    expect(deepDiagnostics.snapshot().valuesTruncated).toBe(1);
+
+    const stringDiagnostics = new DiagnosticsStore();
+    redactValue('text', 'x'.repeat(5000), { diagnostics: stringDiagnostics });
+    expect(stringDiagnostics.snapshot().valuesTruncated).toBe(1);
+
+    const attributeDiagnostics = new DiagnosticsStore();
+    const many: Record<string, number> = {};
+    for (let index = 0; index < 200; index += 1) {
+      many[`attr${index}`] = index;
+    }
+    redactAttributes(many, { diagnostics: attributeDiagnostics });
+    expect(attributeDiagnostics.snapshot().attributesTruncated).toBe(72);
+    expect(attributeDiagnostics.snapshot().valuesTruncated).toBe(0);
+  });
+
+  it('keeps __proto__ as an own property without polluting prototypes', () => {
+    const parsed = JSON.parse('{"__proto__":{"polluted":true},"a":1}') as Record<string, unknown>;
+    const result = redactAttributes(parsed);
+    expect(Object.prototype.hasOwnProperty.call(result, '__proto__')).toBe(true);
+    expect(result['a']).toBe(1);
+    expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
+    expect(Object.getPrototypeOf(result)).toBe(Object.prototype);
+    const nested = redactValue('payload', parsed);
+    expect(
+      typeof nested === 'object' &&
+        nested !== null &&
+        Object.prototype.hasOwnProperty.call(nested, '__proto__'),
+    ).toBe(true);
+    expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
+  });
+});

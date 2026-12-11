@@ -36,9 +36,18 @@ export interface RedactionOptions {
  */
 export const REDACTION_ALLOWLIST: ReadonlySet<string> = new Set(['session.id']);
 
+// Tokenized sensitive names. Beyond the spec list, concatenated
+// compounds (`clientsecret`, `accesstoken`, `authtoken`,
+// `userpassword`) and common credential names (`pwd`, `passphrase`,
+// `credentials`, `encryptionkey`, `signingkey`, `accesskey`, `bearer`,
+// `jwt`, `otp`) are included as a spec-consistent extension (spec
+// section 6.6): tokenized matching still never matches substrings, so
+// `author` and `authority` stay clean.
 const SENSITIVE_TOKENS: ReadonlySet<string> = new Set([
   'password',
   'passwd',
+  'pwd',
+  'passphrase',
   'secret',
   'token',
   'authorization',
@@ -50,7 +59,24 @@ const SENSITIVE_TOKENS: ReadonlySet<string> = new Set([
   'cvv',
   'ssn',
   'auth',
+  'credentials',
+  'credential',
+  'encryptionkey',
+  'signingkey',
+  'accesskey',
+  'bearer',
+  'jwt',
+  'otp',
+  'clientsecret',
+  'accesstoken',
+  'authtoken',
+  'userpassword',
 ]);
+
+/** Strip a trailing digit run: `token1` and `apiKey2` name secrets too. */
+function stripTrailingDigits(token: string): string {
+  return token.replace(/[0-9]+$/, '');
+}
 
 /**
  * Split a key into lowercase tokens on non-alphanumeric separators and
@@ -78,14 +104,19 @@ export function isSensitiveKey(key: string): boolean {
   if (REDACTION_ALLOWLIST.has(key.toLowerCase())) {
     return false;
   }
-  const tokens = tokenizeKey(key);
+  const tokens = tokenizeKey(key).map(stripTrailingDigits);
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index];
-    if (token !== undefined && SENSITIVE_TOKENS.has(token)) {
+    if (token !== undefined && token.length > 0 && SENSITIVE_TOKENS.has(token)) {
       return true;
     }
     const next = tokens[index + 1];
-    if (token !== undefined && next !== undefined && SENSITIVE_TOKENS.has(token + next)) {
+    if (
+      token !== undefined &&
+      next !== undefined &&
+      next.length > 0 &&
+      SENSITIVE_TOKENS.has(token + next)
+    ) {
       return true;
     }
   }
@@ -127,15 +158,55 @@ function replaceCounted(
   });
 }
 
+// PEM and PGP private-key blocks (`BEGIN PGP PRIVATE KEY BLOCK`
+// included), to the matching END line or end of text.
 const PEM_BLOCK =
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g;
-const BEARER_OR_BASIC = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi;
-const JWT_WITH_HEADER = /\beyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\b/g;
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/g;
+// Bearer tokens may contain colons; Basic credentials are base64.
+const BEARER_OR_BASIC = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=:-]+/gi;
+// JWTs anchored on the `eyJ` header prefix, including short and
+// unsigned (`header.payload.` / `header.payload`) forms: the header
+// prefix keeps false positives near zero, so segments may be short
+// and the signature may be empty or absent.
+const JWT_WITH_HEADER = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*)?/g;
 const JWT_SHAPED = /\b[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
+// Key=value secrets in free text. The value is one token or a quoted
+// string; an unquoted multi-word value is a documented limit (only
+// its first word is redacted), because prose after `password:` is
+// indistinguishable from a passphrase without quotes.
 const KEY_VALUE_SECRET =
-  /(["']?(?:password|passwd|api[_-]?key|secret|token|authorization|auth|cookie|private[_-]?key|credit[_-]?card|card[_-]?number|cvv|ssn)["']?\s*[:=]\s*)((?:Bearer|Basic)\s+[^\s,;]+|"[^"]*"|'[^']*'|[^\s,;]+)/gi;
-const EMAIL = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
-const CARD_CANDIDATE = /\b(?:[0-9][ -]?){12,18}[0-9]\b/g;
+  /(["']?(?:password|passwd|pwd|passphrase|api[_-]?key|secret|client[_-]?secret|access[_-]?token|auth[_-]?token|token|authorization|auth|cookie|private[_-]?key|encryption[_-]?key|signing[_-]?key|access[_-]?key|credentials?|bearer|jwt|otp|credit[_-]?card|card[_-]?number|cvv|ssn)[0-9]*["']?\s*[:=]\s*)((?:Bearer|Basic)\s+[^\s,;]+|"[^"]*"|'[^']*'|[^\s,;]+)/gi;
+// Emails, including bracketed-IP domains (`user@[127.0.0.1]`) and
+// `user@localhost`.
+const EMAIL =
+  /\b[A-Za-z0-9._%+-]+@(?:\[[0-9A-Fa-f:.]+\]|localhost\b|[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)/gi;
+// Maximal digit runs (spaces/dashes allowed between groups). No word
+// boundary is required, so a card number glued to a letter or buried
+// in a longer digit run is still examined; the Luhn check decides.
+const CARD_CANDIDATE = /[0-9]+(?:[ -][0-9]+)*/g;
+
+/**
+ * True when a digit string is, or contains, a Luhn-valid card-like
+ * sequence of 13-19 digits. Runs longer than 19 digits are scanned
+ * window by window so a card number inside a longer run cannot hide.
+ */
+function containsCardNumber(digits: string): boolean {
+  if (digits.length < 13) {
+    return false;
+  }
+  if (digits.length <= 19) {
+    return luhnValid(digits);
+  }
+  for (let start = 0; start + 13 <= digits.length; start += 1) {
+    const maxLength = Math.min(19, digits.length - start);
+    for (let length = 13; length <= maxLength; length += 1) {
+      if (luhnValid(digits.slice(start, start + length))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 /**
  * Apply the built-in value rules to a string (an attribute value, a log
@@ -172,7 +243,7 @@ export function redactString(
     CARD_CANDIDATE,
     (match) => {
       const digits = match.replace(/[^0-9]/g, '');
-      return digits.length >= 13 && digits.length <= 19 && luhnValid(digits) ? REDACTED : match;
+      return containsCardNumber(digits) ? REDACTED : match;
     },
     count,
   );
@@ -203,19 +274,26 @@ function isPlainObject(value: object): boolean {
 interface WalkState {
   options: RedactionOptions;
   ancestors: Set<object>;
-  /** Structural caps only (used for custom-redactor output). */
-  capsOnly: boolean;
+}
+
+/** Assign without ever invoking the `__proto__` setter. */
+export function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
 }
 
 function walk(key: string, value: unknown, depth: number, state: WalkState): AttributeValue {
   const { options } = state;
-  if (!state.capsOnly && value !== null && value !== undefined && isSensitiveKey(key)) {
+  if (value !== null && value !== undefined && isSensitiveKey(key)) {
     options.diagnostics?.increment('redactionsApplied');
     return REDACTED;
   }
   if (typeof value === 'string') {
-    const redacted = state.capsOnly ? value : redactString(value, options);
-    return truncateString(redacted, options);
+    return truncateString(redactString(value, options), options);
   }
   if (typeof value === 'number' || typeof value === 'boolean' || value === null) {
     return value;
@@ -227,14 +305,23 @@ function walk(key: string, value: unknown, depth: number, state: WalkState): Att
     !isPlainObject(value)
   ) {
     // Date, Error, and other class instances are not attribute
-    // values; record their string form, redacted and capped.
-    const text =
-      value instanceof Date
-        ? value.toISOString()
-        : value instanceof Error
-          ? `${value.name}: ${value.message}`
-          : String(value);
-    return truncateString(state.capsOnly ? text : redactString(text, options), options);
+    // values; record their string form, redacted and capped. A value
+    // that cannot even be stringified (invalid Date, throwing
+    // name/message/toString getters) fails closed: redacted, counted
+    // as a redaction error, never thrown into application code.
+    let text: string;
+    try {
+      text =
+        value instanceof Date
+          ? value.toISOString()
+          : value instanceof Error
+            ? `${value.name}: ${value.message}`
+            : String(value);
+    } catch {
+      options.diagnostics?.increment('redactionErrors');
+      return REDACTED;
+    }
+    return truncateString(redactString(text, options), options);
   }
   if (Array.isArray(value) || (typeof value === 'object' && value !== null)) {
     if (depth > MAX_DEPTH) {
@@ -242,29 +329,59 @@ function walk(key: string, value: unknown, depth: number, state: WalkState): Att
       return TRUNCATED;
     }
     if (state.ancestors.has(value)) {
+      // A circular reference counts as one truncated value, like any
+      // other value cut by a cap.
       options.diagnostics?.increment('valuesTruncated');
       return CIRCULAR;
     }
     state.ancestors.add(value);
     try {
       if (Array.isArray(value)) {
-        const items = value.slice(0, MAX_ARRAY_ITEMS);
+        // Truncation counts per dropped item, not per container.
         if (value.length > MAX_ARRAY_ITEMS) {
-          options.diagnostics?.increment('valuesTruncated');
+          options.diagnostics?.increment('valuesTruncated', value.length - MAX_ARRAY_ITEMS);
         }
-        return items.map((item) => walk(key, item, depth + 1, state));
+        const result: AttributeValue[] = [];
+        for (let index = 0; index < Math.min(value.length, MAX_ARRAY_ITEMS); index += 1) {
+          try {
+            result.push(walk(key, value[index], depth + 1, state));
+          } catch {
+            // Throwing getter: fail closed for this item only.
+            options.diagnostics?.increment('redactionErrors');
+            result.push(REDACTED);
+          }
+        }
+        return result;
       }
-      const entries = Object.entries(value as Record<string, unknown>);
-      const kept = entries.slice(0, MAX_OBJECT_KEYS);
-      if (entries.length > MAX_OBJECT_KEYS) {
-        options.diagnostics?.increment('valuesTruncated');
+      let keys: string[];
+      try {
+        keys = Object.keys(value as Record<string, unknown>);
+      } catch {
+        options.diagnostics?.increment('redactionErrors');
+        return REDACTED;
+      }
+      if (keys.length > MAX_OBJECT_KEYS) {
+        options.diagnostics?.increment('valuesTruncated', keys.length - MAX_OBJECT_KEYS);
       }
       const result: { [key: string]: AttributeValue } = {};
-      for (const [childKey, childValue] of kept) {
-        if (childValue === undefined) {
+      for (const childKey of keys.slice(0, MAX_OBJECT_KEYS)) {
+        let childValue: unknown;
+        try {
+          childValue = (value as Record<string, unknown>)[childKey];
+        } catch {
+          // Throwing getter: drop this key, keep its siblings.
+          options.diagnostics?.increment('redactionErrors');
           continue;
         }
-        result[childKey] = walk(childKey, childValue, depth + 1, state);
+        if (childValue === undefined) {
+          options.diagnostics?.increment('valuesTruncated');
+          continue;
+        }
+        try {
+          setOwn(result, childKey, walk(childKey, childValue, depth + 1, state));
+        } catch {
+          options.diagnostics?.increment('redactionErrors');
+        }
       }
       return result;
     } finally {
@@ -272,8 +389,10 @@ function walk(key: string, value: unknown, depth: number, state: WalkState): Att
     }
   }
   // undefined, function, symbol, bigint: not representable as an
-  // attribute value. Represented as null inside containers; top-level
-  // attributes with such values are dropped by redactAttributes.
+  // attribute value. Represented as null inside containers (counted
+  // as one truncated value); top-level attributes with such values
+  // are dropped by redactAttributes.
+  options.diagnostics?.increment('valuesTruncated');
   return null;
 }
 
@@ -282,20 +401,23 @@ function walk(key: string, value: unknown, depth: number, state: WalkState): Att
  * object keys are checked individually, recursion stops at depth 4
  * with `[TRUNCATED]`, arrays cap at 64 items, objects at 64 keys,
  * strings at 4096 chars post-redaction, and circular references become
- * `[CIRCULAR]`. The custom redactor is not applied here; it runs per
- * attribute in {@link redactAttributes}.
+ * `[CIRCULAR]`. Truncation counters increment per dropped item/value.
+ * The custom redactor is not applied here; it runs per attribute in
+ * {@link redactAttributes}. Never throws: a value that cannot be read
+ * (throwing getter, invalid Date) fails closed as `[REDACTED]` with
+ * `redactionErrors` incremented.
  */
 export function redactValue(
   key: string,
   value: unknown,
   options: RedactionOptions = {},
 ): AttributeValue {
-  return walk(key, value, 1, { options, ancestors: new Set(), capsOnly: false });
-}
-
-/** Apply only structural caps to a value (custom-redactor output). */
-export function capValue(value: unknown, options: RedactionOptions = {}): AttributeValue {
-  return walk('', value, 1, { options, ancestors: new Set(), capsOnly: true });
+  try {
+    return walk(key, value, 1, { options, ancestors: new Set() });
+  } catch {
+    options.diagnostics?.increment('redactionErrors');
+    return REDACTED;
+  }
 }
 
 function isRepresentable(value: unknown): boolean {
@@ -310,28 +432,50 @@ function isRepresentable(value: unknown): boolean {
 
 /**
  * Redact a whole attribute set: at most 128 attributes (the rest are
- * dropped and counted in `attributesTruncated`), built-in rules first,
- * then the custom redactor per attribute. A custom redactor returning
- * `undefined` drops the attribute; one that throws also drops it and
- * increments `redactionErrors`. Custom output is re-capped
- * structurally so caps hold no matter what it returns.
+ * dropped and counted per attribute in `attributesTruncated`),
+ * built-in rules first, then the custom redactor per attribute. A
+ * custom redactor returning `undefined` drops the attribute; one that
+ * throws also drops it and increments `redactionErrors`. Custom
+ * output is re-run through the built-in value rules and caps, so a
+ * custom redactor cannot reintroduce a secret the built-ins would
+ * have caught. Never throws: an attribute whose value cannot be read
+ * is dropped and counted in `redactionErrors`.
  */
 export function redactAttributes(
   attributes: Record<string, unknown>,
   options: RedactionOptions = {},
 ): Attributes {
-  const entries = Object.entries(attributes);
-  const kept = entries.slice(0, MAX_ATTRIBUTE_COUNT);
-  if (entries.length > MAX_ATTRIBUTE_COUNT) {
-    options.diagnostics?.increment('attributesTruncated', entries.length - MAX_ATTRIBUTE_COUNT);
+  let keys: string[];
+  try {
+    keys = Object.keys(attributes);
+  } catch {
+    options.diagnostics?.increment('redactionErrors');
+    return {};
+  }
+  const kept = keys.slice(0, MAX_ATTRIBUTE_COUNT);
+  if (keys.length > MAX_ATTRIBUTE_COUNT) {
+    options.diagnostics?.increment('attributesTruncated', keys.length - MAX_ATTRIBUTE_COUNT);
   }
   const result: Attributes = {};
-  for (const [key, value] of kept) {
+  for (const key of kept) {
+    let value: unknown;
+    try {
+      value = attributes[key];
+    } catch {
+      options.diagnostics?.increment('redactionErrors');
+      continue;
+    }
     if (key.length === 0 || !isRepresentable(value)) {
       options.diagnostics?.increment('attributesTruncated');
       continue;
     }
-    let redacted = redactValue(key, value, options);
+    let redacted: AttributeValue;
+    try {
+      redacted = walk(key, value, 1, { options, ancestors: new Set() });
+    } catch {
+      options.diagnostics?.increment('redactionErrors');
+      continue;
+    }
     if (options.redactor !== undefined) {
       let custom: AttributeValue | undefined;
       try {
@@ -343,9 +487,18 @@ export function redactAttributes(
       if (custom === undefined) {
         continue;
       }
-      redacted = capValue(custom, options);
+      // Built-in value rules and caps run again on custom output.
+      // The key itself is not re-checked (the custom redactor may
+      // legitimately return a value for a sensitive key it has
+      // already seen redacted), but nested keys are.
+      try {
+        redacted = walk('', custom, 1, { options, ancestors: new Set() });
+      } catch {
+        options.diagnostics?.increment('redactionErrors');
+        continue;
+      }
     }
-    result[key] = redacted;
+    setOwn(result, key, redacted);
   }
   return result;
 }

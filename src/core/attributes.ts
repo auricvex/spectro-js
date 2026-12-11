@@ -1,5 +1,5 @@
-import type { Attributes, AttributeValue } from '../types.js';
-import { type RedactionOptions, redactAttributes, redactValue } from './redaction.js';
+import type { Attributes } from '../types.js';
+import { type RedactionOptions, redactAttributes, setOwn } from './redaction.js';
 
 /**
  * Attribute cleaning: redaction plus caps, in two modes. Spans and logs
@@ -33,32 +33,44 @@ export function cleanAttributes(
   if (attributes === undefined) {
     return {};
   }
-  if (options.mode !== 'simple') {
-    const filtered: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(attributes)) {
-      if (typeof value === 'number' && !Number.isFinite(value)) {
-        options.diagnostics?.increment('attributesTruncated');
-        continue;
-      }
-      filtered[key] = value;
-    }
-    return redactAttributes(filtered, options);
+  // Keys are read one by one so a throwing getter drops only its own
+  // attribute (counted in `redactionErrors`) instead of the whole set.
+  let keys: string[];
+  try {
+    keys = Object.keys(attributes);
+  } catch {
+    options.diagnostics?.increment('redactionErrors');
+    return {};
   }
-  const simple: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(attributes)) {
-    if (!isSimpleValue(value)) {
+  const selected: Record<string, unknown> = {};
+  for (const key of keys) {
+    let value: unknown;
+    try {
+      value = attributes[key];
+    } catch {
+      options.diagnostics?.increment('redactionErrors');
+      continue;
+    }
+    if (
+      options.mode === 'simple'
+        ? !isSimpleValue(value)
+        : typeof value === 'number' && !Number.isFinite(value)
+    ) {
       options.diagnostics?.increment('attributesTruncated');
       continue;
     }
-    simple[key] = value;
+    setOwn(selected, key, value);
   }
-  const cleaned = redactAttributes(simple, options);
+  const cleaned = redactAttributes(selected, options);
+  if (options.mode !== 'simple') {
+    return cleaned;
+  }
   // A custom redactor may return a complex value; metrics still get
   // simple values only.
   const result: Attributes = {};
   for (const [key, value] of Object.entries(cleaned)) {
     if (isSimpleValue(value)) {
-      result[key] = value;
+      setOwn(result, key, value);
     } else {
       options.diagnostics?.increment('attributesTruncated');
     }
@@ -72,15 +84,6 @@ export function cleanMetricAttributes(
   options: RedactionOptions = {},
 ): Attributes {
   return cleanAttributes(attributes, { ...options, mode: 'simple' });
-}
-
-/** Clean one attribute value with built-in redaction and caps. */
-export function cleanAttributeValue(
-  key: string,
-  value: unknown,
-  options: RedactionOptions = {},
-): AttributeValue {
-  return redactValue(key, value, options);
 }
 
 /** Resource attributes a server may carry; everything else is dropped. */
@@ -130,11 +133,22 @@ export function filterResourceAttributes(
   const allowed = new Set(allowlist);
   const kept: Record<string, unknown> = {};
   const droppedKeys: string[] = [];
-  for (const [key, value] of Object.entries(attributes)) {
-    if (allowed.has(key)) {
-      kept[key] = value;
-    } else {
+  let keys: string[];
+  try {
+    keys = Object.keys(attributes);
+  } catch {
+    options.diagnostics?.increment('redactionErrors');
+    return { attributes: {}, droppedKeys };
+  }
+  for (const key of keys) {
+    if (!allowed.has(key)) {
       droppedKeys.push(key);
+      continue;
+    }
+    try {
+      setOwn(kept, key, attributes[key]);
+    } catch {
+      options.diagnostics?.increment('redactionErrors');
     }
   }
   return { attributes: redactAttributes(kept, options), droppedKeys };
