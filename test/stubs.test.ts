@@ -19,19 +19,31 @@ describe('unbuilt entries fail honestly, never fake functionality', () => {
     expect(handler.diagnostics().relayRequests).toBe(0);
   });
 
-  it('sveltekit server handle/handleError name Phase 3', async () => {
+  it('sveltekit server handle/handleError are implemented (Phase 3)', async () => {
     const event = {
       request: new Request('https://example.com/'),
       url: new URL('https://example.com/'),
       route: { id: '/' },
       getClientAddress: () => '127.0.0.1',
     };
-    await expect(handle({ event, resolve: async () => new Response('ok') })).rejects.toThrow(
-      /not yet implemented.*Phase 3/,
-    );
-    expect(() => handleError({ error: new Error('example'), event })).toThrow(
-      /not yet implemented.*Phase 3/,
-    );
+    // Before init: application requests pass through, relay 503s,
+    // and handleError still answers with the generic shape.
+    const response = await handle({ event, resolve: async () => new Response('ok') });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('ok');
+    const relayEvent = {
+      ...event,
+      request: new Request('https://example.com/__spectro/v1/logs', { method: 'POST' }),
+      url: new URL('https://example.com/__spectro/v1/logs'),
+    };
+    const relayResponse = await handle({
+      event: relayEvent,
+      resolve: async () => new Response('app route'),
+    });
+    expect(relayResponse.status).toBe(503);
+    const result = handleError({ error: new Error('example'), event });
+    expect(result.message).toBe('Internal Error');
+    expect(result.errorId.length).toBeGreaterThan(0);
   });
 
   it('sveltekit client init/handleError/navigation name Phase 3', () => {
