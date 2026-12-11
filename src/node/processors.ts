@@ -260,15 +260,22 @@ export class SpectroLogProcessor implements LogRecordProcessor {
         return;
       }
       // Redact via the public setters (D35): body, attributes, and
-      // event name. Attribute removal goes through setAttribute
-      // with undefined for keys the cleaning dropped.
+      // event name. The setter cannot delete (undefined is a no-op
+      // in the SDK), so keys the cleaning dropped are deleted from
+      // the attributes object in place, like span mutation; if a
+      // key survives deletion the record is dropped fail-closed.
       const cleaned: Attributes = cleanAttributes(
         record.attributes as Record<string, unknown>,
         redaction,
       );
+      const mutableAttributes = record.attributes as Record<string, unknown>;
       for (const key of Object.keys(record.attributes)) {
         if (!(key in cleaned)) {
-          record.setAttribute(key, undefined);
+          delete mutableAttributes[key];
+          if (key in mutableAttributes) {
+            diagnostics.increment('redactionErrors');
+            return;
+          }
         }
       }
       for (const [key, value] of Object.entries(cleaned)) {
@@ -283,6 +290,9 @@ export class SpectroLogProcessor implements LogRecordProcessor {
       }
       if (record.eventName !== undefined) {
         record.setEventName(redactText(record.eventName, redaction));
+      }
+      if (record.severityText !== undefined) {
+        record.setSeverityText(redactText(record.severityText, redaction));
       }
       if (this.#options.queue.enqueue(record)) {
         diagnostics.increment('logRecordsEmitted');
