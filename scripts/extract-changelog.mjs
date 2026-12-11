@@ -14,7 +14,7 @@ if (!target) {
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const changelog = readFileSync(resolve(root, 'CHANGELOG.md'), 'utf8');
-const escaped = target.replaceAll('.', '\\.');
+const escaped = target.replace(/[^a-zA-Z0-9]/g, (c) => '\\' + c);
 const heading = new RegExp(`^## \\[${escaped}\\][^\\n]*$`, 'm');
 const match = changelog.match(heading);
 if (!match) {
