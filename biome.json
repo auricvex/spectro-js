@@ -7,7 +7,18 @@
   },
   "files": {
     "ignoreUnknown": false,
-    "includes": ["**", "!dist", "!node_modules", "!.changeset/*.md"]
+    "includes": [
+      "**",
+      "!dist",
+      "!node_modules",
+      "!.changeset/*.md",
+      "!examples/**/*.svelte",
+      "!examples/*/.svelte-kit",
+      "!examples/*/build",
+      "!examples/*/build-base",
+      "!e2e/test-results",
+      "!e2e/playwright-report"
+    ]
   },
   "formatter": {
     "enabled": true,

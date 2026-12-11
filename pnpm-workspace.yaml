@@ -28,3 +28,6 @@ minimumReleaseAgeExclude:
   - rolldown-plugin-dts@0.31.0
   - rolldown@1.5.0
   - tsdown@0.23.10
+  - "@playwright/test@1.66.0"
+  - playwright-core@1.66.0
+  - playwright@1.66.0

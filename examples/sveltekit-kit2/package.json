@@ -1,0 +1,30 @@
+{
+  "name": "@auricvex/spectro-example-sveltekit-kit2",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Example service on SvelteKit 2.70.x: peer-range lower-bound compatibility variant of examples/sveltekit (development and CI only, never published)",
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "scripts": {
+    "build": "svelte-kit sync && vite build",
+    "dev": "vite dev",
+    "preview": "vite preview",
+    "start": "node build",
+    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json"
+  },
+  "dependencies": {
+    "@auricvex/spectro": "workspace:*",
+    "@opentelemetry/api": "1.10.0"
+  },
+  "devDependencies": {
+    "@sveltejs/adapter-node": "5.5.8",
+    "@sveltejs/kit": "2.70.4",
+    "@sveltejs/vite-plugin-svelte": "7.3.3",
+    "svelte": "5.60.2",
+    "svelte-check": "4.7.9",
+    "typescript": "6.0.3",
+    "vite": "8.4.2"
+  }
+}
