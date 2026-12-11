@@ -46,18 +46,24 @@ describe('unbuilt entries fail honestly, never fake functionality', () => {
     expect(result.errorId.length).toBeGreaterThan(0);
   });
 
-  it('sveltekit client init/handleError/navigation name Phase 3', () => {
-    expect(() => clientInit({ serviceName: 'example-service' })).toThrow(
-      /not yet implemented.*Phase 3/,
+  it('sveltekit client is implemented (Phase 3)', () => {
+    // No window/document in this environment: client init is the
+    // browser entry and refuses to run on the server.
+    expect(() => clientInit({ serviceName: 'example-service' })).toThrow(/requires a browser/);
+    // handleError before init still returns the generic shape.
+    const result = clientHandleError({ error: new Error('example') });
+    expect(result.message).toBe('Internal Error');
+    expect(result.errorId).toMatch(/^[0-9a-f-]{36}$/);
+    // Navigation wiring registers callbacks without throwing.
+    let registrations = 0;
+    spectroNavigation(
+      () => {
+        registrations += 1;
+      },
+      () => {
+        registrations += 1;
+      },
     );
-    expect(() => clientHandleError({ error: new Error('example') })).toThrow(
-      /not yet implemented.*Phase 3/,
-    );
-    expect(() =>
-      spectroNavigation(
-        () => {},
-        () => {},
-      ),
-    ).toThrow(/not yet implemented.*Phase 3/);
+    expect(registrations).toBe(2);
   });
 });

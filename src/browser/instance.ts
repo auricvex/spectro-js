@@ -210,6 +210,9 @@ export class BrowserInstance implements SpectroGuard {
       countConsentDropped: () => {
         this.#diagnostics.increment('consentDropped');
       },
+      clearRoutePattern: () => {
+        this.#routePattern = undefined;
+      },
     });
 
     this.#readLinkedTraceContext();
@@ -321,6 +324,11 @@ export class BrowserInstance implements SpectroGuard {
     this.#routePattern = route;
   }
 
+  /** Current exact route pattern, if the navigation helper set one. */
+  get routePattern(): string | undefined {
+    return this.#routePattern;
+  }
+
   #readLinkedTraceContext(): void {
     try {
       const meta = document.querySelector('meta[name="spectro-traceparent"]');
@@ -333,8 +341,18 @@ export class BrowserInstance implements SpectroGuard {
         // Pre-consent data must not exist; the link is not retained.
         return;
       }
-      const match = /^00-([0-9a-f]{32})-([0-9a-f]{16})-0[01]$/.exec(content.trim());
-      if (match !== null && !/^0+$/.test(match[1] ?? '') && !/^0+$/.test(match[2] ?? '')) {
+      const match = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/.exec(content.trim());
+      // Link only to a sampled server span (spec 10.5): the server
+      // injects the meta only when sampled, and an unsampled trace
+      // will not exist upstream to link to. The element is removed
+      // either way; nothing is retained while consent is off.
+      const sampled = match !== null && (Number.parseInt(match[3] ?? '0', 16) & 1) === 1;
+      if (
+        match !== null &&
+        sampled &&
+        !/^0+$/.test(match[1] ?? '') &&
+        !/^0+$/.test(match[2] ?? '')
+      ) {
         this.#linkedTraceId = match[1];
         this.#linkedSpanId = match[2];
       }
