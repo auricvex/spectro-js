@@ -39,6 +39,21 @@ import type { HttpServerRequestRecord } from './metrics.js';
  * `Symbol.for` keys, like the instance registry, so duplicate module
  * copies (the `/node` and `/testing` bundles each contain their own
  * copy of this module) still share one sink and one instance.
+ *
+ * Threat model for this seam: the sink keys are guessable
+ * (`Symbol.for` names are not secrets), so any code already running
+ * in the process could register a sink and receive a copy of
+ * redacted telemetry, or read diagnostics/queue depths through the
+ * internals. That is accepted: in-process code can already read
+ * process memory, environment, and every global, so the seam grants
+ * no capability an attacker with code execution in the process
+ * does not already have. The seam must never become a network or
+ * cross-process surface, must never expose unredacted records or
+ * credentials (it receives only post-redaction batches and counts),
+ * and must not be reachable from remote input — the relay and
+ * browser entries do not import this module. If any of those
+ * properties would change, the seam needs a real capability check,
+ * not a more obscure symbol name.
  */
 
 export interface SpectroCaptureSink {

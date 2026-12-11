@@ -53,7 +53,7 @@ describe('root entry', () => {
   });
 });
 
-describe('node entry (Phase 1 in progress)', () => {
+describe('node entry', () => {
   it('diagnostics before init are all zero, never absent', () => {
     const snapshot = nodeDiagnostics();
     expect(snapshot.spansStarted).toBe(0);
@@ -62,10 +62,26 @@ describe('node entry (Phase 1 in progress)', () => {
     expect(snapshot.lastExportError).toBeUndefined();
   });
 
-  it('init throws a clear not-yet-implemented error instead of faking collection', () => {
-    expect(() => nodeInit({ serviceName: 'example-service' })).toThrow(
-      /not yet implemented.*Phase 1/,
-    );
+  it('init returns a working guard: traced, logger, diagnostics, shutdown', async () => {
+    const guard = nodeInit({
+      serviceName: 'example-service',
+      consoleLogs: false,
+      shutdownSignals: false,
+    });
+    try {
+      expect(guard.enabled).toBe(true);
+      const result = await guard.traced('example.operation', async () => 42);
+      expect(result).toBe(42);
+      guard.logger.info('example log');
+      await guard.flush();
+      const snapshot = guard.diagnostics();
+      expect(snapshot.spansStarted).toBe(1);
+      expect(snapshot.logRecordsEmitted).toBe(1);
+    } finally {
+      await guard.shutdown();
+      await resetSpectroForTests();
+    }
+    expect(getInstanceState()).toBe('uninitialized');
   });
 });
 
