@@ -235,6 +235,7 @@ export class BrowserInstance implements SpectroGuard {
           ? (url, data) => navigator.sendBeacon(url, data)
           : undefined,
       isEnabled: () => this.#enabled,
+      relayMode: config.endpoint === undefined,
     });
 
     const hooks = {

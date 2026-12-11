@@ -37,6 +37,15 @@ export interface TransportOptions {
   sendBeacon?: ((url: string, data: Blob) => boolean) | undefined;
   /** Effective consent state; a disabled transport sends nothing. */
   isEnabled: () => boolean;
+  /**
+   * Relay mode (default): fetch sends carry `x-spectro-client: 1`
+   * and sendBeacon URLs carry `?spectro-beacon=1`, because a
+   * headerless beacon is otherwise indistinguishable from a
+   * cross-site form post server-side. Direct-endpoint mode sends
+   * plain OTLP with neither marker, so collector CORS only needs
+   * content-type (spec 8.6).
+   */
+  relayMode?: boolean;
 }
 
 interface SendOutcome {
@@ -279,7 +288,7 @@ export class BrowserTransport {
   async #fetchWithTimeout(url: string, body: string, keepalive: boolean): Promise<Response> {
     const init: RequestInit = {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: this.#headers(),
       body,
       // Same-origin relay cookies ride along; cross-origin direct
       // mode sends no credentials (spec 8.6, no credential fields).
@@ -397,6 +406,16 @@ export class BrowserTransport {
     return Promise.all(sends).then(() => undefined);
   }
 
+  #headers(): Record<string, string> {
+    return this.#options.relayMode === false
+      ? { 'content-type': 'application/json' }
+      : { 'content-type': 'application/json', 'x-spectro-client': '1' };
+  }
+
+  #beaconUrl(url: string): string {
+    return this.#options.relayMode === false ? url : `${url}?spectro-beacon=1`;
+  }
+
   async #sendFinal(signal: OtlpSignal, body: string, recordCount: number): Promise<void> {
     const { diagnostics } = this.#options;
     const url = signal === 'traces' ? this.#options.tracesUrl : this.#options.logsUrl;
@@ -405,7 +424,10 @@ export class BrowserTransport {
     const sendBeacon = this.#options.sendBeacon;
     if (sendBeacon !== undefined && typeof Blob !== 'undefined') {
       try {
-        beaconQueued = sendBeacon(url, new Blob([body], { type: 'application/json' }));
+        beaconQueued = sendBeacon(
+          this.#beaconUrl(url),
+          new Blob([body], { type: 'application/json' }),
+        );
       } catch {
         beaconQueued = false;
       }
@@ -422,7 +444,7 @@ export class BrowserTransport {
     try {
       const response = await this.#options.fetchFn(url, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: this.#headers(),
         body,
         credentials: 'same-origin',
         keepalive: true,
