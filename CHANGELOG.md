@@ -53,6 +53,19 @@ a released version. Phase 4 (docs and release) is not done.
   3.5.2 and 2.70.4 (optional peer `^2.70.0 || ^3.0.0`), with example
   apps for both majors and a three-browser (Chromium, Firefox,
   WebKit) Playwright e2e suite in CI.
+- Package gates (Phase 4): npm metadata asserted in `pnpm check`;
+  tarball contents derived from the `files` allowlist with every
+  exports target required; a TypeScript consumer snippet compiled
+  against the packed tarball with TypeScript 5.0.4 (the supported
+  floor) and current TypeScript in `pnpm package`; the CI clean
+  consumer runs on both exact Node pins (22.15.0 floor and current
+  LTS) with a `process.version` assertion and a real
+  init/run/shutdown cycle. The README Quick start now leads with
+  install and the SvelteKit three files exactly as written, and
+  `e2e/readme-setup` extracts them from the README, builds a real
+  application around them, and proves browser telemetry reaches
+  the upstream through the relay (Chromium; browser behaviour
+  remains three-browser via `e2e/full-path`).
 - Release tooling: changelog-and-tag releases (this file plus a
   `vX.Y.Z` tag; the release workflow publishes via npm Trusted
   Publishing with provenance and creates the GitHub Release from the

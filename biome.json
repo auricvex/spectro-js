@@ -18,6 +18,7 @@
       "!examples/*/build-base",
       "!examples/*/build-notracing",
       "!examples/*/build-relaypath",
+      "!examples/sveltekit/readme-verbatim",
       "!e2e/test-results",
       "!e2e/playwright-report"
     ]
