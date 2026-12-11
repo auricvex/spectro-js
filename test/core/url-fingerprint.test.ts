@@ -147,6 +147,25 @@ describe('core/url-redaction-adversarial', () => {
     expect(performance.now() - started).toBeLessThan(2_000);
   });
 
+  it('stays linear on punctuation and segment repetitions', () => {
+    // CodeQL js/polynomial-redos flags URL_CANDIDATE for inputs with
+    // many '!' repetitions; measured behaviour is linear (the
+    // left-boundary lookbehind plus bounded scheme prevent retries
+    // inside a run). Pin that so a future pattern change that does
+    // backtrack fails here instead of in production.
+    const cases = [
+      '!'.repeat(100_000),
+      `https://example.com/${'!'.repeat(100_000)}`,
+      'a!'.repeat(50_000),
+      'a/'.repeat(50_000),
+    ];
+    const started = performance.now();
+    for (const input of cases) {
+      expect(redactUrlsInText(input).length).toBeGreaterThan(0);
+    }
+    expect(performance.now() - started).toBeLessThan(2_000);
+  });
+
   it('fingerprinting never throws on throwing getters', () => {
     const hostile = new Error('example failure');
     Object.defineProperty(hostile, 'name', {
