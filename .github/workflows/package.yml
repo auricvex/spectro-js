@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   package:
-    name: Build, publint, types, tarball (Node 24.24.0)
+    name: Build, publint, types, tarball, bundle gate (Node 24.24.0)
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -34,6 +34,8 @@ jobs:
       # below installing the built tarball.
       - name: Build
         run: pnpm build
+      - name: Browser bundle gate (50 KB gzip, no Node builtins)
+        run: node scripts/check-browser-bundle.mjs
       - name: publint
         run: pnpm publint
       - name: are-the-types-wrong

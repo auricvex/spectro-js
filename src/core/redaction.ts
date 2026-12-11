@@ -266,6 +266,32 @@ function truncateString(value: string, options: RedactionOptions): string {
   return value.slice(0, MAX_STRING_LENGTH - TRUNCATED.length) + TRUNCATED;
 }
 
+export const MAX_ATTRIBUTE_KEY_LENGTH = 256;
+
+/**
+ * True when an attribute key itself carries data the value rules
+ * would redact (an email address, a `token=...` pair, a card
+ * number, a URL query) or is unusable as a key (over-long, control
+ * characters). Such attributes are dropped: redacting the value
+ * while forwarding the key would leak exactly what redaction
+ * exists to stop.
+ */
+export function isUnsafeAttributeKey(key: string, options: RedactionOptions = {}): boolean {
+  if (key.length === 0 || key.length > MAX_ATTRIBUTE_KEY_LENGTH) {
+    return true;
+  }
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are the point
+  if (/[\u0000-\u001f\u007f]/.test(key)) {
+    return true;
+  }
+  return (
+    redactString(
+      key,
+      options.redactEmail === undefined ? {} : { redactEmail: options.redactEmail },
+    ) !== key
+  );
+}
+
 function isPlainObject(value: object): boolean {
   const prototype: unknown = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
@@ -377,6 +403,10 @@ function walk(key: string, value: unknown, depth: number, state: WalkState): Att
           options.diagnostics?.increment('valuesTruncated');
           continue;
         }
+        if (isUnsafeAttributeKey(childKey, options)) {
+          options.diagnostics?.increment('redactionsApplied');
+          continue;
+        }
         try {
           setOwn(result, childKey, walk(childKey, childValue, depth + 1, state));
         } catch {
@@ -467,6 +497,10 @@ export function redactAttributes(
     }
     if (key.length === 0 || !isRepresentable(value)) {
       options.diagnostics?.increment('attributesTruncated');
+      continue;
+    }
+    if (isUnsafeAttributeKey(key, options)) {
+      options.diagnostics?.increment('redactionsApplied');
       continue;
     }
     let redacted: AttributeValue;

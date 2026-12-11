@@ -92,6 +92,21 @@
           }
         }
       }
+    },
+    {
+      "includes": ["src/browser/instrument.ts", "test/browser/api.test.ts"],
+      "linter": {
+        "rules": {
+          "suspicious": {
+            "noConsole": {
+              "level": "warn",
+              "options": {
+                "allow": ["warn", "error"]
+              }
+            }
+          }
+        }
+      }
     }
   ]
 }
