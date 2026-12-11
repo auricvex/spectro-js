@@ -18,14 +18,14 @@ describe('unbuilt entries fail honestly, never fake functionality', () => {
     expect(() => setEnabled(true)).toThrow(/not yet implemented.*Phase 2/);
   });
 
-  it('relay handler names Phase 2', () => {
-    expect(() =>
-      createRelayHandler({
-        serviceName: 'example-service',
-        trustedOrigin: 'https://example.com',
-        allowAnonymous: true,
-      }),
-    ).toThrow(/not yet implemented.*Phase 2/);
+  it('relay handler is implemented (Phase 2)', () => {
+    const handler = createRelayHandler({
+      upstreamEndpoint: 'https://upstream.example.com',
+      serviceName: 'example-service',
+      trustedOrigin: 'https://example.com',
+      allowAnonymous: true,
+    });
+    expect(handler.diagnostics().relayRequests).toBe(0);
   });
 
   it('sveltekit server handle/handleError name Phase 3', async () => {
