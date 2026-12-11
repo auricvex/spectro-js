@@ -10,6 +10,20 @@ updates:
         update-types:
           - minor
           - patch
+    # @sveltejs/kit major updates are a deliberate manual decision,
+    # never a Dependabot proposal. examples/sveltekit-kit2 pins Kit
+    # 2.70.4 as compatibility evidence for the ^2.70.0 end of the
+    # optional peer range, so a major bump there would destroy the
+    # fixture; a Kit major for examples/sveltekit likewise changes
+    # the peer range and needs its own decision. This entry covers
+    # the whole pnpm workspace (directory: /), so the rule cannot be
+    # scoped to the Kit 2 example alone. Patch and minor updates
+    # within each pinned major are still proposed. Revisit when the
+    # Kit 2 example is dropped.
+    ignore:
+      - dependency-name: "@sveltejs/kit"
+        update-types:
+          - version-update:semver-major
   - package-ecosystem: github-actions
     directory: /
     schedule:
