@@ -5,7 +5,7 @@
  * Node.js or DOM APIs, so universal code (for example a SvelteKit
  * universal `load`) can import it in both environments.
  */
-export { logger, traced } from './registry.js';
+export { logger, traced } from './core/dispatch.js';
 export type {
   Attributes,
   AttributeValue,
