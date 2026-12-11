@@ -12,7 +12,8 @@ import {
 } from '@opentelemetry/api';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace';
 import type { DiagnosticsStore } from '../core/diagnostics.js';
-import { extractErrorInfo } from '../core/fingerprint.js';
+import { claimErrorLog } from '../core/error-dedupe.js';
+import { errorFingerprint, extractErrorInfo, normalizeErrorType } from '../core/fingerprint.js';
 import type { RedactionOptions } from '../core/redaction.js';
 import { redactText } from '../core/redaction.js';
 import type { Attributes, OtelEscapeHatch, TracedOptions } from '../types.js';
@@ -76,7 +77,11 @@ export function createEscapeHatch(
  * sampled out. Values are already redacted by the span processor
  * for sampled spans; the logger redacts again before export.
  */
-export function emitSpanErrorLog(logger: NodeLogger, span: ReadableSpan): void {
+export function emitSpanErrorLog(
+  logger: NodeLogger,
+  span: ReadableSpan,
+  redaction: RedactionOptions = {},
+): void {
   const exception = span.events.find((event) => event.name === 'exception');
   const exceptionAttributes = (exception?.attributes ?? {}) as Record<string, unknown>;
   const attributes: Attributes = { 'spectro.span.name': span.name };
@@ -87,7 +92,29 @@ export function emitSpanErrorLog(logger: NodeLogger, span: ReadableSpan): void {
     }
   }
   if (typeof attributes['exception.type'] === 'string') {
-    attributes['error.type'] = attributes['exception.type'];
+    attributes['error.type'] = normalizeErrorType(attributes['exception.type']);
+  }
+  // One error log per trace + fingerprint: sequenced
+  // root/resolve spans and captureException describing the
+  // same failure must not each emit a copy.
+  const fingerprint = errorFingerprint(
+    {
+      name:
+        typeof attributes['exception.type'] === 'string' ? attributes['exception.type'] : 'Error',
+      message:
+        typeof attributes['exception.message'] === 'string'
+          ? attributes['exception.message']
+          : (span.status.message ?? `Span ${span.name} ended with error status`),
+      stack:
+        typeof attributes['exception.stacktrace'] === 'string'
+          ? attributes['exception.stacktrace']
+          : undefined,
+    },
+    redaction,
+  );
+  attributes['spectro.error.fingerprint'] = fingerprint;
+  if (claimErrorLog(span.spanContext().traceId, fingerprint)) {
+    return;
   }
   const route = (span.attributes as Record<string, unknown>)['http.route'];
   if (typeof route === 'string') {

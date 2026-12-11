@@ -176,7 +176,7 @@ describe('sveltekit/client handleError (spec 10.4)', () => {
   it('Kit 3 shape: captures, returns generic message with session correlation ID', async () => {
     const guard = init({ serviceName: 'example-service' });
     const result = handleError({
-      kind: 'app',
+      kind: 'unknown',
       error: new Error('database connection failed for internal-host'),
       event: { route: { id: '/users/[id]' } },
     });
@@ -189,7 +189,7 @@ describe('sveltekit/client handleError (spec 10.4)', () => {
     expect(errors).toHaveLength(1);
     const attributes = attributesOf(errors[0] as Record<string, unknown>);
     expect(attributes['spectro.error_id']).toBe(result.errorId);
-    expect(attributes['spectro.sveltekit.kind']).toBe('app');
+    expect(attributes['spectro.sveltekit.kind']).toBe('unknown');
     expect(attributes['http.route']).toBe('/users/[id]');
   });
 
@@ -214,7 +214,7 @@ describe('sveltekit/client handleError (spec 10.4)', () => {
     const guard = init({ serviceName: 'example-service' });
     const failure = new Error('render exploded');
     browser.window.dispatch('error', { error: failure });
-    handleError({ kind: 'app', error: failure, event: { route: { id: '/' } } });
+    handleError({ kind: 'unknown', error: failure, event: { route: { id: '/' } } });
     await guard.flush();
     expect(eventsNamed(browser, 'spectro.browser.error')).toHaveLength(1);
     expect(diagnostics().errorsCaptured).toBe(2);
@@ -247,8 +247,11 @@ describe('sveltekit/client handleError (spec 10.4)', () => {
 
   it('expected 4xx (Kit 3 status on the error) is warn-level', async () => {
     const guard = init({ serviceName: 'example-service' });
-    const expected = Object.assign(new Error('Invalid input'), { status: 422 });
-    handleError({ kind: 'app', error: expected, event: { route: { id: '/form' } } });
+    handleError({
+      kind: 'framework',
+      error: { status: 422, message: 'Invalid input' },
+      event: { route: { id: '/form' } },
+    });
     await guard.flush();
     expect(eventsNamed(browser, 'spectro.browser.error')).toHaveLength(0);
     const warnings = capturedLogs(browser).filter(
@@ -263,7 +266,7 @@ describe('sveltekit/client handleError (spec 10.4)', () => {
 
   it('consent off: no capture, generic shape with a generated ID', async () => {
     const guard = init({ serviceName: 'example-service', enabled: false });
-    const result = handleError({ kind: 'app', error: new Error('hidden failure') });
+    const result = handleError({ kind: 'unknown', error: new Error('hidden failure') });
     expect(result.message).toBe('Internal Error');
     expect(result.errorId).toMatch(/^[0-9a-f-]{36}$/);
     // No session exists while consent is off, and none is exposed.
@@ -287,7 +290,7 @@ describe('sveltekit/client handleError (spec 10.4)', () => {
     const guard = init({ serviceName: 'example-service' });
     let errorId = '';
     await traced('example.operation', () => {
-      errorId = handleError({ kind: 'app', error: new Error('inside span') }).errorId;
+      errorId = handleError({ kind: 'unknown', error: new Error('inside span') }).errorId;
     });
     await guard.flush();
     const spans = capturedSpans(browser).filter((span) => span['name'] === 'example.operation');
@@ -340,5 +343,41 @@ describe('sveltekit/client re-exports', () => {
     // Revoke cleared the user; the ID set while off was dropped,
     // not retained, so it does not resurrect on grant.
     expect(attributesOf(byBody('back on') as Record<string, unknown>)['user.id']).toBeUndefined();
+  });
+});
+
+describe('sveltekit/client expected-error kinds and duplicate metas', () => {
+  it('app/framework/validation kinds warn unless known status is 5xx', async () => {
+    const guard = init({ serviceName: 'example-service' });
+    handleError({
+      kind: 'app',
+      error: { message: 'Not found' },
+      event: { route: { id: '/missing' } },
+    });
+    handleError({ kind: 'app', error: { status: 404, message: 'Not found' } });
+    handleError({ kind: 'validation', error: { status: 400, message: 'Bad Request' } });
+    handleError({ kind: 'framework', error: { status: 503, message: 'Unavailable' } });
+    handleError({ kind: 'app', error: { status: 500, message: 'Boom' } });
+    await guard.flush();
+    const warnings = capturedLogs(browser).filter(
+      (record) =>
+        (record['body'] as Record<string, unknown>)['stringValue'] === 'sveltekit.expected_error',
+    );
+    expect(warnings).toHaveLength(3);
+    expect(warnings.every((record) => record['severityText'] === 'WARN')).toBe(true);
+    expect(eventsNamed(browser, 'spectro.browser.error')).toHaveLength(2);
+  });
+
+  it('removes all duplicate traceparent metas at init', async () => {
+    browser.setMetaTraceparent('00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01');
+    browser.setMetaTraceparent('00-cccccccccccccccccccccccccccccccc-dddddddddddddddd-01');
+    const guard = init({ serviceName: 'example-service' });
+    expect(metaPresent()).toBe(false);
+    await guard.flush();
+    const navigation = eventsNamed(browser, 'spectro.browser.navigation');
+    expect(navigation).toHaveLength(1);
+    expect(attributesOf(navigation[0] as Record<string, unknown>)['spectro.linked_trace_id']).toBe(
+      'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    );
   });
 });

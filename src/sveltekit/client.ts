@@ -26,6 +26,8 @@ import { trace } from '@opentelemetry/api';
 import { type BrowserConfig, init as browserInit } from '../browser/index.js';
 import { BrowserInstance } from '../browser/instance.js';
 import { randomId } from '../browser/session.js';
+import { markErrorRecorded } from '../core/error-dedupe.js';
+import { normalizeErrorType } from '../core/fingerprint.js';
 import { getActiveInstance } from '../core/lifecycle.js';
 import type { Attributes, SpectroGuard } from '../types.js';
 import { takePendingRoutePattern, validRoutePattern } from './client-navigation.js';
@@ -123,17 +125,23 @@ export function handleError(input: ClientHandleErrorInput): {
       if (routePattern !== undefined) {
         attributes['http.route'] = routePattern;
       }
-      if (status !== undefined && status >= 400 && status < 500) {
+      const expected =
+        safe.kind === 'app' || safe.kind === 'framework' || safe.kind === 'validation'
+          ? status === undefined || status < 500
+          : status !== undefined && status >= 400 && status < 500;
+      if (expected) {
         // Expected error: warn level, no exception stack (spec
         // 10.4). The message is an attribute of an internal record
         // and passes through redaction like every log attribute;
         // consent and sampling gate it in the log pipeline.
-        const message = errorMessage(safe);
-        instance.logger.warn('sveltekit.expected_error', {
-          ...attributes,
-          'error.type': errorName(safe.error),
-          ...(message === undefined ? {} : { 'exception.message': message }),
-        });
+        if (!markErrorRecorded(safe.error) && claimExpectedWarn(instance)) {
+          const message = errorMessage(safe);
+          instance.logger.warn('sveltekit.expected_error', {
+            ...attributes,
+            'error.type': normalizeErrorType(errorName(safe.error)),
+            ...(message === undefined ? {} : { 'exception.message': message }),
+          });
+        }
       } else {
         // The pipeline gates on consent itself (counted as
         // consentDropped while off, never emitted), dedupes by
@@ -222,8 +230,29 @@ function errorMessage(input: ClientHandleErrorInput): string | undefined {
     if (typeof input.error === 'string' && input.error.length > 0) {
       return input.error.slice(0, 1024);
     }
+    if (typeof input.error === 'object' && input.error !== null) {
+      const message = (input.error as { message?: unknown }).message;
+      if (typeof message === 'string' && message.length > 0) {
+        return message.slice(0, 1024);
+      }
+    }
   } catch {
     // A throwing getter must not break handleError.
   }
   return undefined;
+}
+
+const EXPECTED_WARN_LIMIT_PER_MINUTE = 60;
+const expectedWarnWindows = new WeakMap<object, { windowStart: number; count: number }>();
+
+/** Rate-cap expected-error warns per instance (60/minute). */
+function claimExpectedWarn(instance: object): boolean {
+  const now = Date.now();
+  let window = expectedWarnWindows.get(instance);
+  if (window === undefined || now - window.windowStart >= 60_000) {
+    window = { windowStart: now, count: 0 };
+    expectedWarnWindows.set(instance, window);
+  }
+  window.count += 1;
+  return window.count <= EXPECTED_WARN_LIMIT_PER_MINUTE;
 }

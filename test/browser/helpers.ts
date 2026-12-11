@@ -122,7 +122,7 @@ export function installFakeBrowser(
   const storage = new Map<string, string>();
   const windowTarget = new FakeEventTarget();
   const documentTarget = new FakeEventTarget();
-  let meta: { getAttribute: () => string; remove: () => void } | null = null;
+  let metas: { getAttribute: () => string; remove: () => void }[] = [];
 
   const history = {
     pushState: (_data: unknown, _unused: string, url?: string | URL | null): void => {
@@ -157,7 +157,8 @@ export function installFakeBrowser(
 
   const fakeDocument = Object.assign(documentTarget, {
     visibilityState: 'visible',
-    querySelector: (_selector: string) => meta,
+    querySelector: (_selector: string) => metas[0] ?? null,
+    querySelectorAll: (_selector: string) => [...metas],
   });
 
   const fakeNavigator = {
@@ -205,15 +206,17 @@ export function installFakeBrowser(
       syncHref();
     },
     setMetaTraceparent: (value) => {
-      meta =
-        value === null
-          ? null
-          : {
-              getAttribute: () => value,
-              remove: () => {
-                meta = null;
-              },
-            };
+      if (value === null) {
+        metas = [];
+        return;
+      }
+      const entry = {
+        getAttribute: () => value,
+        remove: () => {
+          metas = metas.filter((candidate) => candidate !== entry);
+        },
+      };
+      metas.push(entry);
     },
     restore: () => {
       for (const [key, value] of Object.entries(previous)) {

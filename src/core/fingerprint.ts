@@ -156,3 +156,32 @@ export function redactStackTrace(stack: string, options: RedactionOptions = {}):
   options.diagnostics?.increment('valuesTruncated');
   return `${redacted.slice(0, 8192 - '[TRUNCATED]'.length)}[TRUNCATED]`;
 }
+
+const ERROR_TYPE_NAME = /^[A-Za-z][A-Za-z0-9_.]{0,63}$/;
+
+/**
+ * Closed-set `error.type` normalization, used on every span,
+ * log, metric, and error event so the attribute stays
+ * low-cardinality and cannot carry attacker-controlled text:
+ * `5xx`/`4xx` status classes, `aborted`, `timeout`, a sanitized
+ * exception name, or `error` for anything else. A numeric
+ * status (or its string form) maps to its class.
+ */
+export function normalizeErrorType(errorType: unknown): string {
+  if (typeof errorType === 'number' && Number.isInteger(errorType)) {
+    if (errorType >= 500 && errorType <= 599) return '5xx';
+    if (errorType >= 400 && errorType <= 499) return '4xx';
+    return 'error';
+  }
+  if (typeof errorType !== 'string') {
+    return 'error';
+  }
+  const value = errorType.trim();
+  if (value === '5xx' || value === '4xx' || value === 'aborted' || value === 'timeout') {
+    return value;
+  }
+  if (/^[45]\d\d$/.test(value)) {
+    return value.startsWith('5') ? '5xx' : '4xx';
+  }
+  return ERROR_TYPE_NAME.test(value) ? value : 'error';
+}

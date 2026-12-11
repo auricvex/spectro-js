@@ -25,7 +25,7 @@ import { context, ROOT_CONTEXT, type Span, SpanKind, trace } from '@opentelemetr
 import { W3CTraceContextPropagator } from '@opentelemetry/core';
 
 import { markErrorRecorded } from '../core/error-dedupe.js';
-import { extractErrorInfo } from '../core/fingerprint.js';
+import { extractErrorInfo, normalizeErrorType } from '../core/fingerprint.js';
 import { downstreamStatus, handleServerError, recordDownstreamError } from './errors.js';
 import { handleRelayRequest, relaySignal, warnOnBaseMismatch } from './relay.js';
 import { observeResponse, traceparentTransform } from './response.js';
@@ -212,7 +212,7 @@ export async function handle<E extends SpectroRequestEvent>(
           errorType !== undefined &&
           ((statusCode !== undefined && statusCode >= 500) || errorType === 'aborted')
         ) {
-          fallbackSpan.setAttribute('error.type', errorType);
+          fallbackSpan.setAttribute('error.type', normalizeErrorType(errorType));
         }
       } catch {
         // Attributes are decoration.

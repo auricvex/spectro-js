@@ -3,8 +3,11 @@ import type { Meter, Attributes as OtelAttributes } from '@opentelemetry/api';
 
 import { cleanMetricAttributes } from '../core/attributes.js';
 import type { DiagnosticsStore } from '../core/diagnostics.js';
+import { normalizeErrorType } from '../core/fingerprint.js';
 import type { RedactionOptions } from '../core/redaction.js';
 import { normalizeRoutePattern } from '../core/url.js';
+
+export { normalizeErrorType };
 
 /**
  * Metrics (spec section 6.4): HTTP RED instruments with cardinality
@@ -41,8 +44,6 @@ const KNOWN_METHODS: ReadonlySet<string> = new Set([
   'OPTIONS',
 ]);
 
-const SAFE_ERROR_TYPE = /^[A-Za-z][A-Za-z0-9_.]{0,63}$/;
-
 /** Uppercase; known methods pass, anything else becomes `_OTHER`. */
 export function normalizeHttpMethod(method: unknown): string {
   if (typeof method !== 'string') {
@@ -50,22 +51,6 @@ export function normalizeHttpMethod(method: unknown): string {
   }
   const upper = method.trim().toUpperCase();
   return KNOWN_METHODS.has(upper) ? upper : '_OTHER';
-}
-
-/**
- * Normalize `error.type` to a closed set: `5xx`, `aborted`,
- * `timeout`, or a sanitized exception name; anything else `error`.
- * Raw messages never become attribute values.
- */
-export function normalizeErrorType(errorType: unknown): string {
-  if (typeof errorType !== 'string') {
-    return 'error';
-  }
-  const value = errorType.trim();
-  if (value === '5xx' || value === 'aborted' || value === 'timeout') {
-    return value;
-  }
-  return SAFE_ERROR_TYPE.test(value) ? value : 'error';
 }
 
 export interface NodeMetricsOptions {

@@ -1,7 +1,12 @@
 import type { ReadableSpan } from '@opentelemetry/sdk-trace';
 
 import type { DiagnosticsStore } from '../core/diagnostics.js';
-import { errorFingerprint, extractErrorInfo, redactStackTrace } from '../core/fingerprint.js';
+import {
+  errorFingerprint,
+  extractErrorInfo,
+  normalizeErrorType,
+  redactStackTrace,
+} from '../core/fingerprint.js';
 import type { RedactionOptions } from '../core/redaction.js';
 import type { Attributes } from '../types.js';
 import { FORCE_KEEP_ATTRIBUTE } from './processors.js';
@@ -119,7 +124,7 @@ export class ErrorPipeline {
     const eventAttributes: Attributes = {
       ...attributes,
       'event.name': 'spectro.browser.error',
-      'error.type': info.name,
+      'error.type': normalizeErrorType(info.name),
       'exception.type': info.name,
       'exception.message': info.message,
       'spectro.error.fingerprint': fingerprint,

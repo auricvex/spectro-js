@@ -2,7 +2,12 @@ import { context, type Logger as OtelLogger, trace } from '@opentelemetry/api';
 
 import { cleanAttributes } from '../core/attributes.js';
 import type { DiagnosticsStore } from '../core/diagnostics.js';
-import { errorFingerprint, extractErrorInfo, redactStackTrace } from '../core/fingerprint.js';
+import {
+  errorFingerprint,
+  extractErrorInfo,
+  normalizeErrorType,
+  redactStackTrace,
+} from '../core/fingerprint.js';
 import { type RedactionOptions, redactText } from '../core/redaction.js';
 import type { Attributes, Logger, LogLevel } from '../types.js';
 
@@ -242,7 +247,7 @@ export function errorLogAttributes(
   const { diagnostics: _diagnostics, ...stackRedaction } = redaction;
   const result: Attributes = {
     ...attributes,
-    'error.type': info.name,
+    'error.type': normalizeErrorType(info.name),
     'exception.type': info.name,
     'exception.message': info.message,
     'spectro.error.fingerprint': errorFingerprint(error, stackRedaction),

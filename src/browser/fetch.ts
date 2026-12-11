@@ -1,6 +1,6 @@
 import { type Span, SpanStatusCode } from '@opentelemetry/api';
 
-import { extractErrorInfo } from '../core/fingerprint.js';
+import { extractErrorInfo, normalizeErrorType } from '../core/fingerprint.js';
 import { normalizeUrl, normalizeUrlPath } from '../core/url.js';
 import type { Attributes } from '../types.js';
 import type { ResolvedBrowserConfig } from './config.js';
@@ -247,7 +247,7 @@ export class FetchInstrumentation {
         try {
           span.setAttribute('http.response.status_code', response.status);
           if (response.status >= 400) {
-            span.setAttribute('error.type', String(response.status));
+            span.setAttribute('error.type', normalizeErrorType(response.status));
             span.setStatus({ code: SpanStatusCode.ERROR });
           }
         } catch {
@@ -271,7 +271,10 @@ export class FetchInstrumentation {
       } else {
         span.recordException({ name: info.name, message: info.message });
       }
-      span.setAttribute('error.type', info.name === 'AbortError' ? 'aborted' : info.name);
+      span.setAttribute(
+        'error.type',
+        info.name === 'AbortError' ? 'aborted' : normalizeErrorType(info.name),
+      );
       span.setStatus({ code: SpanStatusCode.ERROR, message: info.message });
     } catch {
       // Recording must never replace the application error.

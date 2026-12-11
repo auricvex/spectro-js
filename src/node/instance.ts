@@ -1,5 +1,8 @@
+import { trace } from '@opentelemetry/api';
+
 import { createWarnOnce, resetUnknownKeyWarnings, type WarnFn } from '../core/config.js';
 import { DiagnosticsStore } from '../core/diagnostics.js';
+import { claimErrorLog } from '../core/error-dedupe.js';
 import {
   buildConfigIdentity,
   clearInstanceRecord,
@@ -211,7 +214,7 @@ export class NodeInstance implements SpectroGuard {
   }
 
   #emitSpanErrorLog(span: Parameters<typeof emitSpanErrorLog>[1]): void {
-    emitSpanErrorLog(this.#logger, span);
+    emitSpanErrorLog(this.#logger, span, this.#redaction);
   }
 
   async traced<T>(name: string, fn: () => Promise<T> | T, options?: TracedOptions): Promise<T> {
@@ -236,6 +239,18 @@ export class NodeInstance implements SpectroGuard {
         attributes,
         this.#redaction,
       );
+      // One error log per trace + fingerprint across
+      // captureException and error-status span completion.
+      const fingerprint = errorAttributes['spectro.error.fingerprint'];
+      const traceId = trace.getActiveSpan()?.spanContext().traceId;
+      if (
+        typeof fingerprint === 'string' &&
+        traceId !== undefined &&
+        claimErrorLog(traceId, fingerprint)
+      ) {
+        this.#diagnostics.increment('errorsDeduped');
+        return;
+      }
       this.#logger.emitErrorLog(message, errorAttributes);
     } catch {
       // Telemetry never crashes the app.

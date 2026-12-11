@@ -1,4 +1,4 @@
-import { context, SpanKind, trace } from '@opentelemetry/api';
+import { context, SpanKind, SpanStatusCode, trace } from '@opentelemetry/api';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { init, type NodeConfig } from '../../src/node/index.js';
@@ -716,5 +716,106 @@ describe('sveltekit/prerender', () => {
     expect(duration[0]?.attributes['http.route']).toBe('unmatched');
     expect(duration[0]?.count).toBe(3);
     expect(JSON.stringify(upstream?.captured().metrics)).not.toContain('secret');
+  });
+});
+
+describe('sveltekit/expected-errors-and-dedupe', () => {
+  it('Kit 3 kinds warn unless known status is 5xx; no error logs for expected', async () => {
+    const guard = await initWithUpstream();
+    const event = makeEvent('/missing', { routeId: '/missing' });
+    handleError({ kind: 'app', error: { message: 'Not found' }, event });
+    handleError({ kind: 'framework', error: { status: 404, message: 'Not found' }, event });
+    handleError({ kind: 'validation', error: { status: 400, message: 'Bad Request' }, event });
+    handleError({ kind: 'app', error: { status: 500, message: 'Boom' }, event });
+    handleError({ kind: 'unknown', error: new Error('unexpected'), event });
+    await guard.flush();
+    const logs = upstream?.captured().logs ?? [];
+    expect(logs.filter((log) => log.level === 'warn')).toHaveLength(3);
+    expect(logs.filter((log) => log.level === 'error')).toHaveLength(2);
+  });
+
+  it('sequenced throw produces exactly one error log', async () => {
+    const guard = await initWithUpstream();
+    const tracer = guard.otel.tracer();
+    const root = tracer.startSpan('sveltekit.handle.root', {
+      kind: SpanKind.SERVER,
+      attributes: { 'http.route': '/boom', 'http.url': 'https://example.com/boom' },
+    });
+    const failure = new Error('sequenced boom');
+    const event = makeEvent('/boom', { routeId: '/boom', root });
+    await context.with(trace.setSpan(context.active(), root), async () => {
+      const sequenced = tracer.startSpan('sveltekit.handle.sequenced.handle');
+      await context.with(trace.setSpan(context.active(), sequenced), async () => {
+        await expect(
+          handle({
+            event,
+            resolve: async () => {
+              throw failure;
+            },
+          }),
+        ).rejects.toBe(failure);
+        // Kit then calls handleError with the same error object.
+        handleError({ kind: 'unknown', error: failure, event });
+        sequenced.recordException(failure);
+        sequenced.setStatus({ code: SpanStatusCode.ERROR, message: failure.message });
+        sequenced.end();
+      });
+      root.recordException(failure);
+      root.setStatus({ code: SpanStatusCode.ERROR, message: failure.message });
+      root.end();
+    });
+    await guard.flush();
+    const errorLogs = (upstream?.captured().logs ?? []).filter((log) => log.level === 'error');
+    expect(errorLogs).toHaveLength(1);
+    expect(errorLogs[0]?.traceId).toBe(root.spanContext().traceId);
+  });
+
+  it('expected downstream throw plus handleError warn: one warn, zero error logs', async () => {
+    const guard = await initWithUpstream({ sveltekit: { nativeTracing: false } });
+    const httpError = Object.assign(new Error('Not found'), {
+      status: 404,
+      body: { status: 404, message: 'Not found' },
+    });
+    const event = makeEvent('/missing', { routeId: '/missing' });
+    await expect(
+      handle({
+        event,
+        resolve: async () => {
+          throw httpError;
+        },
+      }),
+    ).rejects.toBe(httpError);
+    handleError({ kind: 'app', error: httpError.body, event });
+    await guard.flush();
+    const logs = upstream?.captured().logs ?? [];
+    expect(logs.filter((log) => log.level === 'error')).toHaveLength(0);
+    expect(logs.filter((log) => log.level === 'warn')).toHaveLength(1);
+    const duration = (upstream?.captured().metrics ?? []).filter(
+      (metric) => metric.name === 'http.server.request.duration',
+    );
+    expect(duration[0]?.attributes['http.response.status_code']).toBe(404);
+    expect(duration[0]?.attributes['error.type']).toBeUndefined();
+  });
+
+  it('thrown redirect records no error and completes RED with its 3xx status', async () => {
+    const guard = await initWithUpstream({ sveltekit: { nativeTracing: false } });
+    const redirect = { status: 302, location: '/elsewhere' };
+    const event = makeEvent('/old', { routeId: '/old' });
+    await expect(
+      handle({
+        event,
+        resolve: async () => {
+          throw redirect;
+        },
+      }),
+    ).rejects.toBe(redirect);
+    await guard.flush();
+    const logs = upstream?.captured().logs ?? [];
+    expect(logs.filter((log) => log.level === 'error')).toHaveLength(0);
+    const duration = (upstream?.captured().metrics ?? []).filter(
+      (metric) => metric.name === 'http.server.request.duration',
+    );
+    expect(duration[0]?.attributes['http.response.status_code']).toBe(302);
+    expect(duration[0]?.attributes['error.type']).toBeUndefined();
   });
 });

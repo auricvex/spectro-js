@@ -331,12 +331,17 @@ export class BrowserInstance implements SpectroGuard {
 
   #readLinkedTraceContext(): void {
     try {
-      const meta = document.querySelector('meta[name="spectro-traceparent"]');
-      if (meta === null) {
+      // Remove every traceparent meta, not just the first: a
+      // duplicate (stale or injected) must not linger in the
+      // DOM or be read by a later init.
+      const metas = document.querySelectorAll('meta[name="spectro-traceparent"]');
+      if (metas.length === 0) {
         return;
       }
-      const content = meta.getAttribute('content') ?? '';
-      meta.remove();
+      const content = metas[0]?.getAttribute('content') ?? '';
+      for (const meta of metas) {
+        meta.remove();
+      }
       if (!this.#enabled) {
         // Pre-consent data must not exist; the link is not retained.
         return;
