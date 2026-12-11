@@ -9,10 +9,10 @@ named in this repository.
 - The publishable package `@auricvex/spectro` lives at the repository
   root (`src/`, built to `dist/` by tsdown). One package, subpath
   exports: `.`, `./node`, `./browser`, `./sveltekit`,
-  `./sveltekit/client`, `./relay`, `./testing`.
+  `./sveltekit/client`, `./relay`, `./testing`, `./package.json`.
 - `examples/*` are pnpm workspace members for development and CI
   only. They are never published; the tarball contains exactly
-  `dist/`, `README.md`, and `LICENSE`.
+  `dist/`, `README.md`, `LICENSE`, and `package.json`.
 - `test/` holds the Vitest suites. `scripts/` holds package checks
   run in CI.
 
@@ -31,8 +31,11 @@ below.
   which builds first) and a clean-consumer install of the built
   tarball all verify the floor. Release packaging builds on the
   current LTS.
-- pnpm via Corepack (`packageManager` in `package.json`):
-  `corepack enable`, then `pnpm install`.
+- pnpm, pinned by the `packageManager` field in `package.json`.
+  Install that pnpm version locally (CI installs it via
+  `pnpm/action-setup`, which reads the field; Corepack no longer
+  ships with Node 25+, so do not rely on it), then
+  `pnpm install --frozen-lockfile`.
 - TypeScript strict mode (`strict`, `noUncheckedIndexedAccess`,
   `exactOptionalPropertyTypes`), target ES2022, ESM only.
 - Vitest for tests; `CHANGELOG.md` plus git tags for versioning
@@ -64,9 +67,11 @@ ESLint 10.16.0 + typescript-eslint 8.75.0 + Prettier 3.10.2):
   carry its own tooling if it needs it. `tsc` strict mode covers the
   type-safety ground a linter cannot.
 
-Rules are fixed, never disabled to hide errors. The single override
-in `biome.json` allows `console` in `scripts/` only, because those
-are command-line check scripts whose output is their interface.
+Rules are fixed, never disabled to hide errors. The three overrides
+in `biome.json` only relax `noConsole`: off in `scripts/` (command-
+line check scripts whose output is their interface), and
+warn/error-only in `src/core/config.ts`,
+`src/browser/instrument.ts`, and `test/browser/api.test.ts`.
 Lint warnings fail CI (`--error-on-warnings`).
 
 ## Verification gate
@@ -75,18 +80,20 @@ Nothing is done until it is verified. Before pushing:
 
 ```sh
 pnpm format        # format + organize imports
-pnpm check         # format check, lint, typecheck
-pnpm test          # Vitest
-pnpm package       # build, publint, are-the-types-wrong, tarball contents
+pnpm check         # format check, lint, typecheck, boundaries, exports, changelog
+pnpm test:coverage # Vitest with the coverage thresholds in vitest.config.ts
+pnpm package       # build, publint, are-the-types-wrong, tarball, bundle gate, smoke
 pnpm check:licenses
-pnpm audit
+pnpm audit --audit-level=moderate
 ```
 
-CI (`.github/workflows/ci.yml`) runs check and test on Node 22.15.0
-and 24.24.0, the package gate, and a clean-consumer install of the
-built tarball on Node 22.15.0, on every push and pull request; the
-e2e workflow runs the SvelteKit examples in Chromium, Firefox, and
-WebKit, and the dependency audit runs weekly. A red CI stops the next
+CI (`.github/workflows/ci.yml`) runs check and test-with-coverage
+on Node 22.15.0 and 24.24.0 (the licence check runs in the check
+job on the current-LTS leg), the package gate, and a clean-consumer
+install of the built tarball on Node 22.15.0, on every push and pull
+request; the e2e workflow runs the SvelteKit examples in Chromium,
+Firefox, and WebKit, and the dependency audit
+(`--audit-level=moderate`) runs weekly. A red CI stops the next
 batch of work.
 
 ## Dependency notes
@@ -95,14 +102,17 @@ batch of work.
   application and spectro share one API instance; development pins
   `1.10.0` exactly.
 - `@sveltejs/kit` is an optional peer (`^2.70.0 || ^3.0.0`), needed
-  only by the `/sveltekit` subpaths. It is not installed for
-  development yet; Phase 3 adds it when the SvelteKit entry switches
-  from minimal structural types to the real Kit types.
+  only by the `/sveltekit` subpaths. The library itself does not
+  install or import Kit: the SvelteKit entry uses minimal structural
+  types (`src/sveltekit/types.ts`) so it builds and loads without the
+  optional peer. The examples install Kit 3 and Kit 2.70.x as
+  compatibility fixtures for both ends of the peer range.
 - OpenTelemetry SDK packages use caret ranges within their generation
   (3.x stable, 0.302.x exporters); the lockfile pins CI.
-- `web-vitals` is deliberately **not** declared yet: it belongs to
-  the Phase 2 browser entry and will be added pinned exactly when
-  that code lands, so Node-only installs do not carry it unused.
+- `web-vitals` is a production dependency pinned exactly (`6.2.3`),
+  used by the browser entry for Core Web Vitals. It is a regular
+  dependency, so Node-only installs carry it too; only the browser
+  entry imports it.
 - No dependency may be added to the browser entry without a
   bundle-size report (budget: 50 KB gzip for the browser entry).
 

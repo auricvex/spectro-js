@@ -59,18 +59,19 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           node-version: ${{ matrix.node }}
-      # Deviation from the template's test:coverage: spectro has no
-      # coverage provider or thresholds configured, so the gate is the
-      # plain test suite until a coverage gate is deliberately added.
-      - name: Test
+      # Coverage gate: v8 provider with thresholds at the measured
+      # baseline in vitest.config.ts (below the template's 90%
+      # standard; ratchet up, never down).
+      - name: Test with coverage
         run: pnpm test:coverage
 
   package:
-    # Deviation from the template name: there is no separate smoke
-    # script; the clean-consumer job below is the smoke test. The
-    # browser bundle gate (50 KB gzip, no Node builtins) is part of
-    # `pnpm package`, as it was in the former package workflow.
-    name: Build, publint, attw, tarball, bundle gate
+    # `pnpm package` includes the clean-room smoke script
+    # (scripts/smoke.mjs) and the browser bundle gate (50 KB gzip, no
+    # Node builtins), as in the former package workflow. The
+    # clean-consumer job below additionally installs the packed
+    # tarball on the Node floor.
+    name: Build, publint, attw, tarball, bundle gate, smoke
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

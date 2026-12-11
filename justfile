@@ -32,7 +32,7 @@ build:
 package:
     pnpm package
 
-# Production dependency licence allowlist (also in the audit workflow)
+# Production dependency licence allowlist (also in the CI check job)
 licenses:
     pnpm check:licenses
 
@@ -40,5 +40,6 @@ licenses:
 e2e:
     pnpm test:e2e
 
-# Full local gate, same as CI
-ci: check coverage package
+# Full local gate (CI additionally runs the clean-consumer job on the
+# Node floor; e2e is a separate workflow)
+ci: check licenses coverage package

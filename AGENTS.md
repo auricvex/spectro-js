@@ -65,14 +65,15 @@ treated as stable: weakening one is a breaking change at any version.
 
 ## Boundaries (do not break)
 
-- Core entry (`src/index.ts` + its imports): no `node:` imports, no DOM
+- Core entry (`src/index.ts` + its imports): no Node builtin imports
+  (`node:`-prefixed or bare), no DOM
   globals, no runtime package imports (type-only references to the
   `@opentelemetry/api` peer are exempt). Enforced by
   `scripts/check-boundaries.mjs` because the shared tsconfig includes
   the DOM lib. Platform code goes in `src/node/` / `src/browser/`.
-- `./browser`, `./sveltekit/client`, and `./relay` graphs: no `node:`
-  imports. The built browser and client bundles must stay within the
-  50 KB gzip budget, free of Node builtins and secret-handling code
+- `./browser`, `./sveltekit/client`, and `./relay` graphs: no Node
+  builtin imports (`node:`-prefixed or bare). The built browser and
+  client bundles must stay within the 50 KB gzip budget, free of Node builtins and secret-handling code
   paths (`scripts/check-browser-bundle.mjs`). No dependency may be
   added to the browser entry without a bundle-size report. The budget
   may only be raised by an explicit decision, never silently.
@@ -115,4 +116,4 @@ the changelog documents every break; patch versions never break.
 First-ever publish is the one-time bootstrap dispatch publishing the
 `0.0.0` placeholder with the temporary `NPM_BOOTSTRAP_TOKEN` secret
 (placeholder-first is mandatory; delete the secret and revoke the
-token immediately after) — see README "Publishing".
+token immediately after) — see CONTRIBUTING.md "Releases".
